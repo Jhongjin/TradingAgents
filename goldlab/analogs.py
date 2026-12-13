@@ -41,7 +41,7 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 from .contracts import CONTRACTS, GOLD_FUTURES
-from .data import BarSeries, cache_dir, cache_path
+from .data import BarSeries, cache_dir, cache_path, cache_readable
 
 WINDOW = 60
 NEIGHBOURS = 10
@@ -93,6 +93,8 @@ def load_arrays(symbol: str, interval: str) -> Arrays:
     path = cache_path(symbol, interval)
     if not path.exists():
         raise FileNotFoundError(f"no stored bars at {path}; run `bars sync` or set GOLDLAB_CACHE_DIR")
+    if not cache_readable(symbol, interval):
+        raise ValueError(f"{path} does not start as a CSV (a security agent may have wrapped it); `bars sync --db` rebuilds it")
     frame = pd.read_csv(path, usecols=["timestamp", "close", "volume"])
     stamps = pd.to_datetime(frame["timestamp"], utc=True, format="ISO8601")
     seconds = (stamps.astype("int64") // (10**9 if stamps.dt.unit == "ns" else {"us": 10**6, "ms": 10**3, "s": 1}[stamps.dt.unit])).to_numpy(dtype=np.int64)

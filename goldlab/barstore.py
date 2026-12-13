@@ -37,7 +37,20 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from .data import Bar, BarSeries, _parse_timestamp, fetch_bars, read_cache, read_cache_tail, update_cache, write_cache
+from .data import (
+    Bar,
+    BarSeries,
+    _parse_timestamp,
+    cache_path,
+    cache_readable,
+    fetch_bars,
+    quarantine_cache,
+    read_cache,
+    read_cache_tail,
+    salvage_tail,
+    update_cache,
+    write_cache,
+)
 
 # Bars at the end of the stored series whose values a new fetch may replace.
 REFRESH_TAIL = 6
@@ -114,6 +127,7 @@ class SyncReport:
     db_inserted: int = 0
     db_updated: int = 0
     tail_only: bool = False    # True: only the end of the history was read; total/first count that part
+    rebuilt_from: str | None = None   # the unreadable file moved aside before a rebuild
     sources: dict[str, int] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
 
@@ -232,14 +246,27 @@ def sync_bars(
 
     # only the end of the history can change, so only the end is read and written
     want_since = fresh.bars[0].timestamp - timedelta(days=TAIL_MARGIN_DAYS) if fresh.bars else None
-    file_series, head = read_cache_tail(symbol, interval, since=want_since, rows=TAIL_MIN_ROWS)
     db_since: datetime | None = None
-    if file_series is None and head == 0:
-        file_series, head = read_cache(symbol, interval), None      # no file, or a tail that can not stand alone
+    if cache_path(symbol, interval).exists() and not cache_readable(symbol, interval):
+        # wrapped by a security agent (or otherwise not a CSV from its first byte):
+        # keep the plain rows at its end, move it aside, rebuild from the database
+        file_series, head = salvage_tail(symbol, interval), None
+        moved = quarantine_cache(symbol, interval)
+        report.rebuilt_from = moved.name
+        report.notes.append(
+            f"저장 파일을 처음부터 읽을 수 없어(보안 프로그램 암호화 등) {moved.name}(으)로 옮기고, "
+            f"DB와 파일 끝의 평문 {len(file_series.bars) if file_series else 0}줄로 다시 만들었습니다."
+        )
+        if repo is None:
+            report.notes.append("DB 없이 실행해 파일 끝에 남은 줄과 새로 받은 봉만 들어 있습니다. --db로 다시 동기화하세요.")
     else:
-        report.tail_only = head > 0
-        starts = [stamp for stamp in (want_since, file_series.bars[0].timestamp if file_series else None) if stamp is not None]
-        db_since = min(starts) if starts and head > 0 else None
+        file_series, head = read_cache_tail(symbol, interval, since=want_since, rows=TAIL_MIN_ROWS)
+        if file_series is None and head == 0:
+            file_series, head = read_cache(symbol, interval), None      # no file, or a tail that can not stand alone
+        else:
+            report.tail_only = head > 0
+            starts = [stamp for stamp in (want_since, file_series.bars[0].timestamp if file_series else None) if stamp is not None]
+            db_since = min(starts) if starts and head > 0 else None
     history = load_history(symbol, interval, repo=repo, cached=file_series, since=db_since)
     before = history.bars if history else ()
 

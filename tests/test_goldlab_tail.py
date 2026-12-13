@@ -107,3 +107,52 @@ def test_load_recent_merges_the_same_span_of_the_database(store):
     got = load_recent("GC=F", "5m", repo=Repo(), rows=400)
     assert len(got.bars) == 400 and asked["since"] == _bar(2600).timestamp
     assert got.bars[-1].source == "databento"
+
+
+def _wrap(path, plain_tail=b""):
+    """What the security agent left on 2026-12-03: its container, then rows appended in plain text."""
+    path.write_bytes(b"SCDSA004\x00\x00R\x00\xab\x1f\xf1:\x18<" + bytes(range(256)) * 40 + b"\n" + plain_tail)
+
+
+def _row(bar):
+    return f"{bar.timestamp.isoformat()},{bar.open},{bar.high},{bar.low},{bar.close},{bar.volume},{bar.source}\r\n".encode()
+
+
+def test_a_wrapped_file_is_unreadable_to_the_tail_and_full_readers(store):
+    from goldlab.data import cache_readable, salvage_tail
+
+    write_cache(BarSeries("GC=F", "5m", (_bar(0),)))
+    path = cache_path("GC=F", "5m")
+    assert cache_readable("GC=F", "5m")
+    _wrap(path, b"".join(_row(_bar(i)) for i in range(100, 110)))
+    assert not cache_readable("GC=F", "5m")
+    assert read_cache_tail("GC=F", "5m", rows=5) == (None, 0)       # no more appending to it
+    assert read_cache("GC=F", "5m") is None
+    assert salvage_tail("GC=F", "5m").bars == tuple(_bar(i) for i in range(100, 110))
+
+
+def test_sync_moves_a_wrapped_file_aside_and_rebuilds_it_from_the_database(store):
+    stored = [_bar(i, source="databento") for i in range(0, 300)]
+    path = cache_path("GC=F", "5m")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _wrap(path, b"".join(_row(_bar(i)) for i in range(300, 320)))   # plain rows the DB also lacks
+    written = {}
+
+    class Repo:
+        def goldlab_load_bars(self, symbol, interval, *, since=None):
+            assert since is None                                    # a rebuild reads the whole history
+            return [{"ts": b.timestamp, "open": b.open, "high": b.high, "low": b.low, "close": b.close, "volume": b.volume, "source": b.source} for b in stored]
+
+        def goldlab_upsert_bars(self, symbol, interval, rows):
+            written["rows"] = rows
+            return {"inserted": len(rows), "updated": 0}
+
+    fresh = BarSeries("GC=F", "5m", tuple(_bar(i) for i in range(315, 330)))
+    report = sync_bars("GC=F", "5m", repo=Repo(), fetch=lambda *a, **k: fresh)
+    assert report.rebuilt_from and report.rebuilt_from.startswith("GC_F__5m.csv.unreadable-")
+    assert (store / report.rebuilt_from).read_bytes().startswith(b"SCDSA004")   # kept, not deleted
+    got = read_cache("GC=F", "5m").bars
+    assert [b.timestamp for b in got] == [_bar(i).timestamp for i in range(330)]
+    assert got[0].source == "databento" and not report.tail_only
+    assert path.read_bytes().startswith(b"timestamp,")
+    assert len(written["rows"]) == 30                               # the salvaged and new rows reach the DB

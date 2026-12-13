@@ -307,6 +307,55 @@ def _parse_row(line: bytes) -> Bar | None:
         return None
 
 
+CACHE_HEADER = b"timestamp,"
+
+
+def cache_readable(symbol: str, interval: str) -> bool:
+    """Whether the stored CSV starts as one. False for a missing file too.
+
+    A managed laptop's document-security agent can wrap a .csv in its own
+    container (seen 2026-12-03: every store file began with ``SCDSA004``). Rows
+    appended afterwards stay plain at the end, so a tail read still works while
+    every full read fails; this check catches that state before anything appends.
+    """
+
+    try:
+        with cache_path(symbol, interval).open("rb") as handle:
+            return handle.read(len(CACHE_HEADER)) == CACHE_HEADER
+    except OSError:
+        return False
+
+
+def salvage_tail(symbol: str, interval: str) -> BarSeries | None:
+    """The plain rows at the end of an unreadable file, oldest first; None if there are none."""
+
+    try:
+        lines = cache_path(symbol, interval).read_bytes().split(b"\n")
+    except OSError:
+        return None
+    bars: list[Bar] = []
+    for line in reversed(lines):
+        if not line.strip():
+            continue
+        bar = _parse_row(line)
+        if bar is None:
+            break
+        bars.append(bar)
+    bars.reverse()
+    ordered = all(left.timestamp < right.timestamp for left, right in zip(bars, bars[1:]))
+    return BarSeries(symbol=symbol, interval=interval, bars=tuple(bars)) if bars and ordered else None
+
+
+def quarantine_cache(symbol: str, interval: str, *, now: datetime | None = None) -> Path:
+    """Move an unreadable store file aside (never delete it) and return where it went."""
+
+    source = cache_path(symbol, interval)
+    stamp = (now or datetime.now(timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
+    target = source.with_name(f"{source.name}.unreadable-{stamp}")
+    os.replace(source, target)
+    return target
+
+
 def read_cache_tail(
     symbol: str, interval: str, *, since: datetime | None = None, rows: int | None = None
 ) -> tuple[BarSeries | None, int]:
@@ -320,7 +369,7 @@ def read_cache_tail(
     """
 
     source = cache_path(symbol, interval)
-    if not source.exists():
+    if not source.exists() or not cache_readable(symbol, interval):
         return None, 0
     want_rows = max(1, rows or 0)
     block = 256 * 1024
