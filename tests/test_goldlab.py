@@ -600,3 +600,15 @@ def test_every_bar_carries_the_second_that_tells_candles_apart():
     assert quote["last_price"] == series.bars[-1].close
     assert quote["delay_seconds"] > 3600          # the synthetic bars are dated 2025, so far behind
     assert frame["delay_seconds"] == quote["delay_seconds"] or abs(frame["delay_seconds"] - quote["delay_seconds"]) < 5
+
+
+def test_the_page_places_my_pattern_beside_the_chart_and_reads_bar_epochs():
+    from goldlab.chart_view import VIEW_CSS, VIEW_JS
+
+    # the journal's "since" is the first bar's UTC epoch (index 5), not its text label (index 0)
+    assert "new Date(f.bars[0][5] * 1000)" in VIEW_JS and "f.bars[0][0] - KST_SHIFT" not in VIEW_JS
+    # the my-pattern light has a stale/unknown state and no green
+    assert "P_STALE_MIN" in VIEW_JS and "unknown" in VIEW_JS
+    assert "#16a34a" not in VIEW_CSS and "green" not in VIEW_CSS.lower()
+    # one column on phones keeps the card order instead of dropping the right column under everything
+    assert ".grid > .col { display:contents; }" in VIEW_CSS

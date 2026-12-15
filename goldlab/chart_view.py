@@ -42,21 +42,23 @@ VIEW_CSS = """
   --bg:#f4f6fa; --card:#ffffff; --fg:#0f172a; --muted:#64748b; --line:#e2e8f0; --soft:#eef2f7;
   --up:#e5383b; --down:#2f6fed; --up-bg:rgba(229,56,59,.12); --down-bg:rgba(47,111,237,.12);
   --gold:#d4a017; --gold-bg:rgba(212,160,23,.16); --gold-fg:#8a6500; --shadow:0 1px 2px rgba(15,23,42,.06);
-  --tip:rgba(255,255,255,.97); }
+  --tip:rgba(255,255,255,.97);
+  --pat-red:#dc2626; --pat-red-bg:rgba(220,38,38,.08); --pat-amber:#d97706; --pat-amber-bg:rgba(217,119,6,.10); --live-ok:#475569; }
 @media (prefers-color-scheme: dark) { :root {
   --bg:#0b0f17; --card:#121826; --fg:#e5e7eb; --muted:#94a3b8; --line:#1f2937; --soft:#1a2232;
   --up:#ff5d5d; --down:#5b8cff; --up-bg:rgba(255,93,93,.16); --down-bg:rgba(91,140,255,.16);
   --gold:#e0b341; --gold-bg:rgba(224,179,65,.18); --gold-fg:#e6c15f; --shadow:none;
-  --tip:rgba(18,24,38,.97); } }
+  --tip:rgba(18,24,38,.97);
+  --pat-red:#f87171; --pat-red-bg:rgba(248,113,113,.14); --pat-amber:#fbbf24; --pat-amber-bg:rgba(251,191,36,.14); --live-ok:#cbd5e1; } }
 * { box-sizing:border-box; }
-html, body { margin:0; background:var(--bg); color:var(--fg); }
+html, body { margin:0; background:var(--bg); color:var(--fg); overflow-x:clip; }
 body { font:13px/1.5 -apple-system,"Segoe UI","Malgun Gothic",system-ui,sans-serif; }
 .gl { max-width:1480px; margin:0 auto; padding:16px; }
 .top { display:flex; align-items:center; gap:12px 16px; flex-wrap:wrap; margin-bottom:14px; }
 .brand { display:flex; align-items:center; gap:8px; font-weight:700; font-size:15px; letter-spacing:-.01em; }
 .brand i { width:22px; height:22px; border-radius:7px; background:linear-gradient(135deg,#f5c84c,#b8860b); display:inline-block; }
 .seg { display:inline-flex; background:var(--soft); border-radius:9px; padding:3px; gap:2px; flex-wrap:wrap; }
-.seg button { all:unset; box-sizing:border-box; padding:5px 11px; border-radius:7px; font-weight:600; color:var(--muted); cursor:pointer; font-size:12px; }
+.seg button { all:unset; box-sizing:border-box; white-space:nowrap; flex:none; padding:5px 11px; border-radius:7px; font-weight:600; color:var(--muted); cursor:pointer; font-size:12px; }
 .seg button:hover { color:var(--fg); }
 .seg button:focus-visible { outline:2px solid var(--gold); outline-offset:1px; }
 .seg button.on { background:var(--card); color:var(--fg); box-shadow:0 1px 2px rgba(0,0,0,.12); }
@@ -66,16 +68,28 @@ body { font:13px/1.5 -apple-system,"Segoe UI","Malgun Gothic",system-ui,sans-ser
 .chip { display:inline-flex; align-items:center; gap:6px; padding:3px 9px; border-radius:999px; font-size:11px; font-weight:600; background:var(--soft); color:var(--muted); white-space:nowrap; }
 .chip.up { background:var(--up-bg); color:var(--up); } .chip.down { background:var(--down-bg); color:var(--down); }
 .chip.live:before { content:""; width:7px; height:7px; border-radius:50%; background:#94a3b8; }
-.chip.live.on:before { background:var(--up); box-shadow:0 0 0 3px var(--up-bg); }
-.chip.live.err:before { background:var(--down); }
-.grid { display:grid; grid-template-columns:minmax(0,1fr) 320px; gap:14px; align-items:start; }
-@media (max-width:900px) { .grid { grid-template-columns:1fr; } .price { margin-left:0; width:100%; } }
+.chip.live.on:before { background:var(--live-ok); box-shadow:0 0 0 3px var(--soft); }
+.chip.live.err:before { background:var(--pat-red); }
+@media (min-width:901px) { .top { position:sticky; top:0; z-index:20; background:var(--bg); padding:8px 0; margin-top:-8px; border-bottom:1px solid var(--line); } }
+.pchip { all:unset; box-sizing:border-box; cursor:pointer; display:inline-flex; align-items:center; gap:6px; padding:3px 10px; border-radius:999px; font-size:11.5px; font-weight:700;
+  border:1px solid var(--line); background:var(--soft); color:var(--fg); white-space:nowrap; max-width:100%; overflow:hidden; text-overflow:ellipsis; }
+.pchip:before { content:""; width:9px; height:9px; border-radius:50%; background:var(--muted); flex:none; }
+.pchip.amber { border-color:var(--pat-amber); background:var(--pat-amber-bg); } .pchip.amber:before { background:var(--pat-amber); }
+.pchip.red { border-color:var(--pat-red); background:var(--pat-red-bg); } .pchip.red:before { background:var(--pat-red); }
+.pchip.unknown { border-style:dashed; color:var(--muted); }
+.pchip:focus-visible { outline:2px solid var(--gold); outline-offset:1px; }
+.grid { display:grid; grid-template-columns:minmax(0,1fr) 360px; gap:14px; align-items:start; }
+/* one column on narrow screens: the two columns dissolve and the cards follow their order (chart, my pattern, verdict ...) */
+@media (max-width:900px) { .grid { display:flex; flex-direction:column; align-items:stretch; } .grid > .col { display:contents; } .price { margin-left:0; width:100%; } }
+@media (max-width:600px) { .gl { padding:10px 12px; } .top { gap:8px 10px; }
+  .top .seg, .card .tools { flex-wrap:nowrap; overflow-x:auto; max-width:100%; scrollbar-width:none; } .top .seg::-webkit-scrollbar, .tools::-webkit-scrollbar { display:none; }
+  .tog { flex:none; } .head small.hint { display:none; } }
 .col { display:flex; flex-direction:column; gap:14px; min-width:0; }
-.card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:14px; box-shadow:var(--shadow); min-width:0; }
+.card { word-break:keep-all; background:var(--card); border:1px solid var(--line); border-radius:14px; padding:14px; box-shadow:var(--shadow); min-width:0; }
 .card > h3, .head { margin:0 0 10px; font-size:12px; font-weight:600; color:var(--muted); display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; }
 .card > h3 small, .head small { font-weight:400; font-size:11px; }
 .tools { display:flex; gap:6px; flex-wrap:wrap; margin-bottom:8px; }
-.tog { all:unset; box-sizing:border-box; display:inline-flex; align-items:center; gap:6px; padding:3px 9px; border:1px solid var(--line); border-radius:999px; font-size:11px; font-weight:600; color:var(--muted); cursor:pointer; }
+.tog { all:unset; box-sizing:border-box; white-space:nowrap; display:inline-flex; align-items:center; gap:6px; padding:3px 9px; border:1px solid var(--line); border-radius:999px; font-size:11px; font-weight:600; color:var(--muted); cursor:pointer; }
 .tog i { width:8px; height:8px; border-radius:50%; background:currentColor; opacity:.35; }
 .tog.on { color:var(--fg); border-color:var(--muted); } .tog.on i { opacity:1; }
 .tog:focus-visible { outline:2px solid var(--gold); outline-offset:1px; }
@@ -106,6 +120,7 @@ body { font:13px/1.5 -apple-system,"Segoe UI","Malgun Gothic",system-ui,sans-ser
 .up { color:var(--up); } .down { color:var(--down); }
 .scroll { overflow-x:auto; }
 table { width:100%; border-collapse:collapse; font-size:12px; }
+.pdetail th.num, .pdetail td.num { text-align:right; }
 th { font-size:11px; color:var(--muted); text-align:left; font-weight:600; padding:6px 8px; border-bottom:1px solid var(--line); white-space:nowrap; }
 td { padding:8px; border-bottom:1px solid var(--line); white-space:nowrap; }
 tr:last-child td { border-bottom:0; }
@@ -123,13 +138,22 @@ svg.fan .fm { fill:none; stroke:var(--fg); stroke-width:2.4; }
 .notes summary { cursor:pointer; font-weight:600; }
 .notes p { margin:8px 0 0; }
 .warn { color:var(--muted); font-size:11px; margin-top:6px; }
-.plight { display:flex; align-items:center; gap:10px; border:1px solid var(--line); border-radius:10px; padding:10px 12px; margin-bottom:8px; }
-.plight .dot { width:14px; height:14px; border-radius:50%; flex:none; background:var(--muted); }
-.plight.amber .dot { background:#d97706; } .plight.red .dot { background:#dc2626; }
-.plight.amber { border-color:#d97706; } .plight.red { border-color:#dc2626; }
-.pwarn { color:#dc2626 !important; }
-.plight b { font-size:14px; } .plight .why { font-size:12px; color:var(--muted); }
-tr.pon td { background:var(--gold-bg); }
+.plight { display:flex; align-items:flex-start; gap:10px; border:1px solid var(--line); border-left-width:4px; border-radius:10px; padding:10px 12px; margin-bottom:8px; background:var(--soft); }
+.plight .dot { width:14px; height:14px; border-radius:50%; flex:none; background:var(--muted); margin-top:3px; }
+.plight.amber { border-color:var(--pat-amber); background:var(--pat-amber-bg); } .plight.amber .dot { background:var(--pat-amber); }
+.plight.red { border-color:var(--pat-red); background:var(--pat-red-bg); } .plight.red .dot { background:var(--pat-red); }
+.plight.unknown { border-style:dashed; } .plight.unknown .dot { background:transparent; border:2px dashed var(--muted); }
+.plight b { font-size:15px; } .plight .why { font-size:12.5px; color:var(--fg); margin-top:2px; line-height:1.5; }
+.preentry { margin:0 0 8px; padding:8px 10px; border-radius:8px; background:var(--pat-red-bg); border:1px solid var(--pat-red); color:var(--pat-red); font-size:12px; line-height:1.5; }
+#pcard .kpis { grid-template-columns:repeat(2,minmax(0,1fr)); margin-top:0; gap:8px; }
+.kpi.is-amber { border-color:var(--pat-amber); background:var(--pat-amber-bg); } .kpi.is-red { border-color:var(--pat-red); background:var(--pat-red-bg); }
+.prules { margin:10px 0 0; padding:0; list-style:none; font-size:12px; line-height:1.6; }
+.prules li { display:flex; gap:7px; align-items:baseline; } .prules li:before { content:""; width:7px; height:7px; border-radius:50%; flex:none; background:var(--pat-amber); }
+.prules li.red:before { background:var(--pat-red); }
+.pdetail { margin-top:10px; border:1px solid var(--line); border-radius:10px; padding:8px 10px; } .pdetail > summary { cursor:pointer; font-weight:600; color:var(--muted); font-size:12px; }
+tr.pon-amber td { background:var(--pat-amber-bg); } tr.pon-red td { background:var(--pat-red-bg); }
+.slim { display:flex; gap:6px 18px; flex-wrap:wrap; align-items:baseline; margin-top:10px; padding-top:10px; border-top:1px solid var(--line); }
+.slim .k { color:var(--muted); font-size:11px; margin-right:5px; } .slim .v { font-weight:700; font-variant-numeric:tabular-nums; }
 .rev h4 { margin:14px 0 4px; font-size:12px; font-weight:700; }
 .rev h4:first-child { margin-top:0; }
 .rev ul { margin:0; padding-left:18px; line-height:1.65; }
@@ -142,8 +166,8 @@ tr.pon td { background:var(--gold-bg); }
 .turn:first-of-type { border-top:0; }
 .turn .who { display:flex; gap:8px; flex-wrap:wrap; align-items:baseline; }
 .turn .tag { display:inline-block; padding:1px 7px; border-radius:6px; background:var(--soft); color:var(--muted); font-size:10.5px; font-weight:600; }
-.turn .bad { color:var(--down); }
-.jrn .kpis { margin-top:0; }
+.turn .bad { color:var(--pat-red); }
+.jrn .kpis { margin-top:0; grid-template-columns:repeat(2,minmax(0,1fr)); }
 .jrn form { margin:12px 0; padding:12px; border:1px solid var(--line); border-radius:12px; background:var(--soft); }
 .jrn .frow { display:flex; gap:8px 10px; flex-wrap:wrap; align-items:flex-end; margin-top:8px; }
 .jrn .frow:first-child { margin-top:0; }
@@ -158,7 +182,7 @@ tr.pon td { background:var(--gold-bg); }
 .jrn button.act[disabled] { opacity:.5; cursor:default; }
 .jrn .side button.on.long { background:var(--up-bg); color:var(--up); } .jrn .side button.on.short { background:var(--down-bg); color:var(--down); }
 .jrn .picks .tog.on { border-color:var(--gold); color:var(--gold-fg); }
-.jrn .msg { font-size:12px; min-height:16px; } .jrn .msg.err { color:var(--down); }
+.jrn .msg { font-size:12px; min-height:16px; } .jrn .msg.err { color:var(--pat-red); }
 .jrn tr.jr { cursor:pointer; } .jrn tr.jr:hover td { background:var(--soft); }
 .jrn tr.jd td { white-space:normal; background:var(--soft); }
 .jrn .jd .grid2 { display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:6px 18px; font-size:12px; line-height:1.6; }
@@ -244,7 +268,7 @@ function makeSessionPrimitive() {
               if (y == null || y < 0 || y > mediaSize.height) continue;
               c.strokeStyle = w.colour + '99'; c.setLineDash([2, 4]);
               c.beginPath(); c.moveTo(left, y); c.lineTo(right, y); c.stroke(); c.setLineDash([]);
-              c.font = '9px system-ui'; c.fillText(tag + ' ' + price.toFixed(prec()), left + 3, y - 2);
+              if (right - left > 70) { c.font = '9px system-ui'; c.fillText(tag + ' ' + price.toFixed(prec()), left + 3, y - 2); }
             }
           }
         }
@@ -322,9 +346,11 @@ function drawOverlays(f) {
 
   priceLines.forEach((line) => candle.removePriceLine(line)); priceLines = [];
   if (ST.show.forming) {
-    for (const shape of f.forming || []) {
+    // only the three closest to the price get a line; the 형성 중 card lists all of them
+    const near = (f.forming || []).slice().sort((a, b) => Math.abs(a.distance || 0) - Math.abs(b.distance || 0)).slice(0, 3);
+    for (const shape of near) {
       priceLines.push(candle.createPriceLine({ price: shape.trigger, color: shape.direction === 'bullish' ? up : down, lineStyle: 2, lineWidth: 1,
-        axisLabelVisible: true, title: (shape.direction === 'bullish' ? '▲ ' : '▼ ') + shape.label }));
+        axisLabelVisible: true, title: (shape.direction === 'bullish' ? '▲' : '▼') + (window.innerWidth > 600 ? ' ' + shape.label : '') }));
     }
   }
 
@@ -438,15 +464,14 @@ function renderKpis() {
   const f = ST.frame; if (!f || !f.bars.length) return;
   const last = f.bars[f.bars.length - 1];
   const rows = isDaily() ? f.bars.slice(-20) : f.bars.filter((b) => b[5] > last[5] - 86400);
-  $('k1').textContent = isDaily() ? '최근 20봉 고가' : '최근 24시간 고가';
-  $('k2').textContent = isDaily() ? '최근 20봉 저가' : '최근 24시간 저가';
-  $('hi').textContent = fmt(Math.max(...rows.map((b) => b[2])));
-  $('lo').textContent = fmt(Math.min(...rows.map((b) => b[3])));
+  const hi = Math.max(...rows.map((b) => b[2])), lo = Math.min(...rows.map((b) => b[3]));
+  $('k1').textContent = isDaily() ? '최근 20봉 고가' : '24시간 고가';
+  $('k2').textContent = isDaily() ? '최근 20봉 저가' : '24시간 저가';
+  $('hi').textContent = fmt(hi); $('lo').textContent = fmt(lo); $('rg').textContent = fmt(hi - lo);
   const s = f.study_summary;
-  $('fdr').textContent = s ? s.survivors + ' / ' + s.tested : '-';
-  $('fdrsub').textContent = s ? 'FDR 통과 칸 / 검사한 칸' : '아직 측정 안 함';
-  $('method').textContent = !s ? '측정 없음' : (s.method === 'walk_forward_v1' ? '순차 검증 · 수축 · FDR' : '구형 측정 (수축 없음)');
-  $('methodsub').textContent = s ? (s.signals ? s.signals + '개 신호 · ' + s.start + ' ~ ' + s.end : '') : '';
+  $('studyline').textContent = !s ? '패턴 통계: 아직 측정 안 함'
+    : '패턴 통계: 검정 통과 ' + s.survivors + ' / ' + s.tested + '칸 · ' + (s.method === 'walk_forward_v1' ? '순차 검증 · 수축 · FDR' : '구형 측정 (수축 없음)')
+      + (s.signals ? ' · ' + s.signals + '개 신호 ' + s.start + ' ~ ' + s.end : '');
 }
 
 function renderVerdict() {
@@ -465,7 +490,7 @@ function renderForming() {
     const rec = s.samples ? '완성 시 승률 ' + pct(s.win_rate) + ' · 기준 대비 ' + pctp(s.edge_win_rate) + ' · 표본 ' + s.samples : '완성 시 기록 측정 없음';
     return '<div class="row"><span><b class="' + (s.direction === 'bullish' ? 'up' : 'down') + '">' + (s.direction === 'bullish' ? '▲ ' : '▼ ') + esc(s.label) + '</b> ' + confChip(s)
       + '<br><span class="muted">' + esc(s.stage) + ' · ' + esc(rec) + '</span></span>'
-      + '<span class="num" style="text-align:right">' + esc(s.trigger_label) + '<br><b>' + fmt(s.trigger) + '</b><br><span class="muted ' + (s.distance >= 0 ? 'up' : 'down') + '">' + (s.distance >= 0 ? '+' : '') + (s.distance * 100).toFixed(2) + '%</span></span></div>';
+      + '<span class="num" style="text-align:right;flex:none;white-space:nowrap">' + esc(s.trigger_label) + '<br><b>' + fmt(s.trigger) + '</b><br><span class="muted ' + (s.distance >= 0 ? 'up' : 'down') + '">' + (s.distance >= 0 ? '+' : '') + (s.distance * 100).toFixed(2) + '%</span></span></div>';
   }).join('') : '<div class="muted">지금 형성 중인 구조 패턴이 없습니다. 완성된 패턴은 최근 신호 표를 보세요.</div>';
 }
 
@@ -532,7 +557,7 @@ function renderAnalogs() {
   const ageH = (Date.now() - new Date(a.computed_at).getTime()) / 3600000;
   const trading = lastBar && (Date.now() / 1000 - lastBar) < 6 * 3600;      // bars are still arriving
   const stale = trading && ageH > 3;
-  sub.innerHTML = '계산 ' + esc(kstText(a.computed_at)) + ' KST' + (stale ? ' · <b style="color:var(--down)">오래됨 (' + Math.floor(ageH) + '시간 전)</b>' : '');
+  sub.innerHTML = '계산 ' + esc(kstText(a.computed_at)) + ' KST' + (stale ? ' · <b style="color:var(--pat-amber)">오래됨 (' + Math.floor(ageH) + '시간 전)</b>' : '');
   const rows = (a.horizons || []).map((h) => {
     const s = (a.summary || {})[String(h)]; if (!s) return '';
     const cls = s.median >= 0 ? 'up' : 'down';
@@ -542,7 +567,7 @@ function renderAnalogs() {
   const v = a.validation;
   const vrows = v ? Object.entries(v.horizons || {}).map(([h, r]) => esc(h) + '봉 적중 ' + pct(r.hit_rate) + ' (기준 ' + pct(r.base) + ', n=' + (r.n || 0) + ')').join(' · ') : '';
   const list = a.analogs.map((x) => '<div class="row" style="padding:5px 0"><span class="num">' + esc(kstText(x.end)) + '</span><span class="muted num">유사도 ' + (x.similarity * 100).toFixed(0) + '%</span></div>').join('');
-  body.innerHTML = (stale ? '<div class="warn" style="margin:0 0 6px;color:var(--down)">계산한 지 오래돼 지금 차트와 어긋날 수 있습니다.</div>' : '')
+  body.innerHTML = (stale ? '<div class="warn" style="margin:0 0 6px;color:var(--pat-amber)">계산한 지 오래돼 지금 차트와 어긋날 수 있습니다.</div>' : '')
     + fanSvg(a)
     + '<div class="muted" style="margin:2px 0 6px">가는 선: 닮은 ' + a.analogs.length + '곳의 그 뒤 흐름 (지금 종가를 0으로, 지금 변동성에 맞춰 환산) · 굵은 선: 중앙값</div>'
     + '<table><thead><tr><th></th><th>상승 비율</th><th>중앙값 (사분위)</th></tr></thead><tbody>' + rows + '</tbody></table>'
@@ -586,7 +611,7 @@ function renderReview() {
   const sig = r.symbol + '|' + r.date + '|' + r.generated_at;
   if (ST.reviewSig === sig) return;                       // keep a opened 토론 보기 open across refreshes
   ST.reviewSig = sig;
-  sub.innerHTML = esc(r.date) + ' (KST) · ' + (r.mode === 'debate' ? '3자 토론' : '<b style="color:var(--down)">단독 작성</b>') + ' · ' + money((r.usage || {}).cost_usd);
+  sub.innerHTML = esc(r.date) + ' (KST) · ' + (r.mode === 'debate' ? '3자 토론' : '<b style="color:var(--pat-amber)">단독 작성</b>') + ' · ' + money((r.usage || {}).cost_usd);
   const secs = REVIEW_SECTIONS.map(([k, title]) => {
     const items = (r.sections || {})[k] || [];
     if ((k === 'dissent' || k === 'journal') && !items.length) return '';
@@ -648,13 +673,13 @@ async function loadJournal() {
   if (!jToken()) { jSetState('lock', ''); return; }
   try {
     // the newest entries plus every entry inside the bars on screen (an imported account history is thousands long)
-    const f = ST.frame, first = f && f.bars.length ? new Date((f.bars[0][0] - KST_SHIFT) * 1000).toISOString() : null;
+    const f = ST.frame, first = f && f.bars.length ? new Date(f.bars[0][5] * 1000).toISOString() : null;   // [5] is the bar's UTC epoch
     const data = await jfetch('GET', '?limit=300&symbol=' + encodeURIComponent(ST.symbol) + (first ? '&since=' + encodeURIComponent(first) : ''));
     J.entries = data.entries || []; J.stats = data.stats; if (data.tags) J.tags = data.tags;
     jSetState('ready'); renderJournal(); renderJournalPrefill(); drawJournal();
     loadPattern().catch(() => {});
   } catch (error) {
-    if (error.status === 401 || error.status === 403) { jSetState('lock', '접근 코드가 맞지 않습니다'); return; }
+    if (error.status === 401 || error.status === 403) { pClear(); jSetState('lock', '접근 코드가 맞지 않습니다'); return; }
     if (error.status === 503) { jSetState('lock', '저장소가 아직 준비되지 않았습니다: ' + error.message); return; }
     jSetState('lock', '불러오지 못했습니다: ' + error.message);
   }
@@ -694,9 +719,9 @@ function renderJournalStats() {
   const s = J.stats; if (!s) { $('jstats').innerHTML = ''; $('jtagtable').innerHTML = ''; return; }
   const t = s.total;
   $('jstats').innerHTML = statBox('종료한 판단', t.n + '건', '진행 중 ' + t.open + ' · 관망 ' + t.watch)
-    + statBox('적중률', t.hit_rate == null ? '-' : pct(t.hit_rate), t.n ? t.wins + '/' + t.n + '건 이익' : '아직 없음')
-    + statBox('평균 R', t.avg_r == null ? '-' : rtxt(t.avg_r), 'R = 비용 뺀 손익 / 스톱까지 위험 (' + t.r_n + '건)', pnlCls(t.avg_r))
-    + statBox('순손익 (비용 후)', usd(t.net_usd), J.entries.length && J.entries.every((e) => e.broker) ? '계좌 기록 기준 (수수료·스왑 포함)' : J.entries.some((e) => e.broker) ? 'MT5 거래는 계좌 기록, 직접 기록은 슬리피지 1틱 양쪽 + 수수료' : '슬리피지 1틱 양쪽 + 수수료', pnlCls(t.net_usd));
+    + statBox('평균 R', t.avg_r == null ? '-' : rtxt(t.avg_r), 'R = 비용 뺀 손익 / 스톱까지 위험 (' + t.r_n + '건)', pnlCls(t.avg_r));
+  const totals = '<div class="kpis" style="margin:0 0 10px">' + statBox('적중률', t.hit_rate == null ? '-' : pct(t.hit_rate), t.n ? t.wins + '/' + t.n + '건 이익' : '아직 없음')
+    + statBox('순손익 (비용 후)', usd(t.net_usd), J.entries.length && J.entries.every((e) => e.broker) ? '계좌 기록 기준 (수수료·스왑 포함)' : J.entries.some((e) => e.broker) ? 'MT5 거래는 계좌 기록, 직접 기록은 슬리피지 1틱 양쪽 + 수수료' : '슬리피지 1틱 양쪽 + 수수료', pnlCls(t.net_usd)) + '</div>';
   const rows = [];
   for (const [tag, b] of Object.entries(s.by_tag || {})) rows.push(bucketRow('# ' + tag, b));
   const tr = { with: '추세 태그와 같은 방향', against: '추세 태그와 반대 방향', range: '추세 태그 횡보' };
@@ -706,6 +731,7 @@ function renderJournalStats() {
   for (const [k, b] of Object.entries(s.by_side || {})) if (b.n) rows.push(bucketRow('방향 ' + SIDE_KO[k], b));
   $('jtagtable').innerHTML = rows.length ? '<table><thead><tr><th>구분</th><th>건수</th><th>적중</th><th>평균 R</th><th>순손익</th></tr></thead><tbody>' + rows.join('') + '</tbody></table>'
     + (t.small_sample ? '<div class="warn">종료한 판단이 ' + (30) + '건 미만이라 비율은 우연일 수 있습니다. 표본이 쌓일 때까지 참고만 하세요.</div>' : '') : '<div class="muted">종료한 판단이 쌓이면 태그별·맥락별 성적이 여기에 표시됩니다.</div>';
+  $('jtagtable').insertAdjacentHTML('afterbegin', totals);
 }
 
 function entryDetail(e) {
@@ -735,7 +761,7 @@ function entryDetail(e) {
   const rel = { agree: '기록 방향이 연구소 신호와 같은 쪽', against: '기록 방향이 연구소 신호와 반대쪽', mixed: '연구소 신호가 엇갈림' }[al.signals];
   const trel = { with: '추세 태그와 같은 방향', against: '추세 태그와 반대 방향', range: '추세 태그는 횡보' }[al.trend];
   if (rel || trel) lines.push([rel, trel].filter(Boolean).join(' · '));
-  for (const flag of al.tag_flags || []) lines.push('<span class="down">' + esc(flag) + '</span>');
+  for (const flag of al.tag_flags || []) lines.push('<span style="color:var(--pat-amber)">' + esc(flag) + '</span>');
   for (const n of (lab.notes || []).concat(g.notes || [])) lines.push('<span class="muted">' + esc(n) + '</span>');
   if (lines.length) bits.push('<div class="muted" style="margin-top:6px"><b>연구소가 그 시각에 본 것</b> (진입 봉 이전 자료만)</div>' + lines.map((x) => '<div style="font-size:12px">' + x + '</div>').join(''));
   const actions = '<div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap;align-items:center">'
@@ -747,7 +773,8 @@ function entryDetail(e) {
 
 function renderJournal() {
   renderJournalStats();
-  const rows = J.entries.map((e) => {
+  const LIMIT = 15, shown = J.showAll ? J.entries : J.entries.slice(0, LIMIT);
+  const rows = shown.map((e) => {
     const g = e.grade || {}, sc = DATA.symbols.find((s) => s.key === e.symbol) || { label: e.symbol, precision: 1 };
     const px = (v) => (v == null ? '-' : Number(v).toLocaleString('en-US', { minimumFractionDigits: sc.precision, maximumFractionDigits: sc.precision }));
     const sideCls = e.side === 'long' ? 'up' : e.side === 'short' ? 'down' : '';
@@ -763,11 +790,13 @@ function renderJournal() {
       + '<td>' + (e.tags || []).slice(0, 2).map((t) => '<span class="tagchip">' + esc(t) + '</span>').join('') + '</td></tr>' + (open ? entryDetail(e) : '');
   });
   $('jlist').innerHTML = rows.length ? '<div class="scroll"><table><thead><tr><th>시각 (KST)</th><th>판단</th><th>가격</th><th>결과 (비용 후)</th><th>태그</th></tr></thead><tbody>' + rows.join('') + '</tbody></table></div>'
+    + (J.entries.length > LIMIT ? '<button type="button" class="act ghost" id="jmore" style="margin-top:8px">' + (J.showAll ? '최근 ' + LIMIT + '건만 보기' : '전체 ' + J.entries.length + '건 보기') + '</button>' : '')
     : '<div class="soon">아직 기록한 판단이 없습니다.<br>위 입력칸에서 방향을 고르고 기록하면 여기에 쌓이고, 채점은 5분봉으로 자동입니다.</div>';
   document.querySelectorAll('[data-jrow]').forEach((tr) => {
     const toggle = () => { const id = tr.dataset.jrow; if (J.open.has(id)) J.open.delete(id); else J.open.add(id); renderJournal(); };
     tr.addEventListener('click', toggle); tr.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); toggle(); } });
   });
+  if ($('jmore')) $('jmore').addEventListener('click', () => { J.showAll = !J.showAll; renderJournal(); });
   document.querySelectorAll('[data-jdel]').forEach((b) => b.addEventListener('click', () => journalDelete(b.dataset.jdel)));
   document.querySelectorAll('[data-jexit]').forEach((b) => b.addEventListener('click', () => journalExit(b.dataset.jexit)));
   document.querySelectorAll('[data-jreopen]').forEach((b) => b.addEventListener('click', () => journalPatch(b.dataset.jreopen, { exit_ts: null, exit_price: null }, '종료를 취소했습니다')));
@@ -850,12 +879,24 @@ function barTimeFor(sec) {
 }
 function journalMarkers() {
   const out = [], up = css('--up'), down = css('--down'), muted = css('--muted');
+  const stopouts = new Map();          // one label per bar, however many positions the stop-out closed
   if (J.state !== 'ready') return out;
   for (const e of J.entries) {
     if (e.symbol !== ST.symbol) continue;
     const g = e.grade || {}, t = barTimeFor(new Date(e.entry_ts).getTime() / 1000);
     if (t == null) continue;
     const win = g.result === 'win' ? up : g.result === 'loss' ? down : muted;
+    if (e.broker) {
+      // an imported account has thousands of trades: a small arrow per entry, a label only on stop-outs and open positions
+      const open = g.status !== 'closed';
+      if (e.side === 'long') out.push({ time: t, position: 'belowBar', shape: 'arrowUp', color: up, size: open ? 1.2 : 0.6, text: open ? '롱 ' + e.broker.volume + '랏' : '' });
+      else if (e.side === 'short') out.push({ time: t, position: 'aboveBar', shape: 'arrowDown', color: down, size: open ? 1.2 : 0.6, text: open ? '숏 ' + e.broker.volume + '랏' : '' });
+      if (g.status === 'closed' && g.exit_ts && g.broker_exit === 'stopout') {
+        const x = barTimeFor(new Date(g.exit_ts).getTime() / 1000);
+        if (x != null) stopouts.set(x, (stopouts.get(x) || 0) + 1);
+      }
+      continue;
+    }
     const tail = g.status === 'closed' && e.side !== 'flat' ? ' ' + (g.r_net != null ? rtxt(g.r_net) : usd(g.net_usd)) : '';
     if (e.side === 'long') out.push({ time: t, position: 'belowBar', shape: 'arrowUp', color: up, size: 1.4, text: '롱' + tail });
     else if (e.side === 'short') out.push({ time: t, position: 'aboveBar', shape: 'arrowDown', color: down, size: 1.4, text: '숏' + tail });
@@ -868,6 +909,7 @@ function journalMarkers() {
       }
     }
   }
+  for (const [x, n] of stopouts) out.push({ time: x, position: 'aboveBar', shape: 'square', color: css('--pat-red'), size: 1.1, text: '강제청산' + (n > 1 ? ' ' + n : '') });
   return out;
 }
 function drawJournal() { if (ST.frame && chart) drawOverlays(ST.frame); }
@@ -878,7 +920,7 @@ function drawJournalLines() {
     for (const e of J.entries) {
       if (e.symbol !== ST.symbol || e.side === 'flat' || !e.grade || e.grade.status !== 'open') continue;
       const col = e.side === 'long' ? css('--up') : css('--down'), name = SIDE_KO[e.side];
-      J.lines.push(candle.createPriceLine(lineOpts(e.entry_price, col, 0, name + ' 기록 ' + (e.broker ? 'MT5 ' + e.broker.volume + '랏' : e.contracts + '계약'))));
+      J.lines.push(candle.createPriceLine(lineOpts(e.entry_price, col, 0, name + ' ' + (e.broker ? e.broker.volume + '랏' : e.contracts + '계약'))));
       if (e.stop) J.lines.push(candle.createPriceLine(lineOpts(e.stop, css('--muted'), 2, name + ' 스톱')));
       if (e.target) J.lines.push(candle.createPriceLine(lineOpts(e.target, css('--gold'), 2, name + ' 목표')));
     }
@@ -888,62 +930,99 @@ function drawJournalLines() {
 
 
 // ---------- my pattern: the light for the open positions, and how my past baskets ended ----------
-const P = { timer: null, data: null };
+const P = { timer: null, data: null, error: null, seq: 0 };
 const P_RULES = ['역행 물타기 2회 이상', '물타기 2회 이상 + 양방향', '열린 랏이 첫 진입의 3배 이상', '열린 랏이 첫 진입의 5배 이상', '계좌 여유: 하루 변동폭 1배 미만', '계좌 여유: 하루 변동폭 1/4 미만'];
+const P_STALE_MIN = 20;                    // the snapshot task runs every 5 minutes
+const P_NAME = { grey: '회색', amber: '주황', red: '빨강', unknown: '확인 불가' };
+// which rule applies now, and whether it is one of the red ones (same thresholds as goldlab/my_baskets.py)
 function pApplies(rule, lv) {
   const b = lv.buffer_days, a = lv.adds_against || 0, x = lv.lots_x || 0;
-  return { '역행 물타기 2회 이상': a >= 2, '물타기 2회 이상 + 양방향': a >= 2 && lv.both_sides, '열린 랏이 첫 진입의 3배 이상': x >= 3, '열린 랏이 첫 진입의 5배 이상': x >= 5,
-           '계좌 여유: 하루 변동폭 1배 미만': b != null && b < 1, '계좌 여유: 하루 변동폭 1/4 미만': b != null && b < 0.25 }[rule] || false;
+  const hit = { '역행 물타기 2회 이상': a >= 2, '물타기 2회 이상 + 양방향': a >= 2 && lv.both_sides, '열린 랏이 첫 진입의 3배 이상': x >= 3, '열린 랏이 첫 진입의 5배 이상': x >= 5,
+                '계좌 여유: 하루 변동폭 1배 미만': b != null && b < 1, '계좌 여유: 하루 변동폭 1/4 미만': b != null && b < 0.25 }[rule] || false;
+  if (!hit) return '';
+  return ['물타기 2회 이상 + 양방향', '열린 랏이 첫 진입의 5배 이상', '계좌 여유: 하루 변동폭 1/4 미만'].includes(rule) ? 'red' : 'amber';
+}
+function pClear() {
+  P.data = null; P.error = null; P.seq++;
+  if (P.timer) { clearInterval(P.timer); P.timer = null; }
+  if ($('pcard')) $('pcard').hidden = true;
+  if ($('pchip')) $('pchip').hidden = true;
 }
 async function loadPattern() {
-  if (!jToken() || !$('pcard')) return;
+  if (!jToken() || !$('pcard')) { pClear(); return; }
+  const seq = ++P.seq, symbol = ST.symbol;
   try {
-    const r = await fetch('/api/admin/lab/gold/my-pattern?symbol=' + encodeURIComponent(ST.symbol), { cache: 'no-store', headers: { 'X-TradingAgents-Worker-Token': jToken() } });
-    if (!r.ok) { $('pcard').hidden = true; return; }
-    P.data = await r.json(); renderPattern();
-  } catch (e) { /* the panel is optional */ }
-  if (P.timer) clearInterval(P.timer);
-  P.timer = setInterval(() => { loadPattern().catch(() => {}); }, 60000);
+    const r = await fetch('/api/admin/lab/gold/my-pattern?symbol=' + encodeURIComponent(symbol), { cache: 'no-store', headers: { 'X-TradingAgents-Worker-Token': jToken() } });
+    if (seq !== P.seq || symbol !== ST.symbol) return;          // the code was cleared or the symbol changed meanwhile
+    if (r.status === 401 || r.status === 403) { pClear(); return; }
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    P.data = await r.json(); P.error = null;
+  } catch (e) {
+    if (seq !== P.seq) return;
+    P.error = (e && e.message) || '불러오지 못함';
+  }
+  renderPattern();
+  if (!P.timer) P.timer = setInterval(() => { loadPattern().catch(() => {}); }, 60000);
+}
+function pTile(label, value, sub, level) {
+  return '<div class="kpi' + (level ? ' is-' + level : '') + '"><div class="k">' + esc(label) + '</div><div class="v num">' + value + '</div><div class="sub">' + esc(sub || '') + '</div></div>';
 }
 function renderPattern() {
-  const d = P.data, card = $('pcard'); if (!d || !card) return;
+  const card = $('pcard'), chip = $('pchip'); if (!card) return;
+  const d = P.data;
   card.hidden = false;
-  if (d.status !== 'ok') { $('pbody').innerHTML = '<div class="soon">MT5 계좌 상태가 아직 저장되지 않았습니다.<br>MT5를 켠 채로 거래 가져오기가 한 번 돌면 여기에 표시됩니다.</div>'; return; }
-  const lv = d.live || {}, a = d.account || {};
-  const name = { grey: '회색', amber: '주황', red: '빨강' }[lv.level_name] || '회색';
-  const head = lv.level_name === 'red' ? '과거 강제청산 직전 기록과 닮은 상태' : lv.level_name === 'amber' ? '과거에 손실이 커졌던 묶음에서 자주 보인 상태' : (lv.positions ? '아래 기준에 해당하지 않음 (안전하다는 뜻은 아님)' : '이 종목에 열린 포지션 없음');
+  if (!d && !P.error) return;
+  const a = (d && d.account) || {}, lv = (d && d.live) || {};
   const age = a.read_at ? Math.round((Date.now() - new Date(a.read_at).getTime()) / 60000) : null;
-  $('psub').textContent = (a.server || '') + (age != null ? ' · ' + (age < 1 ? '방금' : age + '분 전') + ' 기준' : '');
-  let h = '<div class="plight ' + esc(lv.level_name || 'grey') + '"><span class="dot"></span><div><b>' + name + '</b> · ' + esc(head)
-    + (lv.reasons && lv.reasons.length ? '<div class="why">' + lv.reasons.map(esc).join(' · ') + '</div>' : '') + '</div></div>';
-  if (lv.positions) {
-    const buf = lv.buffer_pts == null ? '순노출 0 (양방향 같은 랏)' : '$' + lv.buffer_pts.toLocaleString('en-US') + (lv.buffer_days != null ? ' · 하루 변동폭 ' + lv.buffer_days + '배' : '');
-    h += '<div class="kpis">' + statBox('열린 포지션', lv.positions + '개', '합 ' + lv.open_lots + '랏 · 순 ' + lv.net_lots + '랏' + (lv.both_sides ? ' · 양방향' : ''))
-      + statBox('계좌 여유', buf, '평가금이 0이 되는 반대 방향 거리 (증거금 청산은 더 먼저)')
-      + statBox('손실 중 추가', (lv.adds_against || 0) + '회', '첫 포지션보다 불리한 가격에 같은 방향')
-      + statBox('랏 배수', (lv.lots_x || 0) + '배', '열린 랏 ÷ 첫 포지션 랏') + '</div>';
+  // failed, missing or old data must not read as an ordinary grey light
+  let state = lv.level_name || 'grey', head, why = lv.reasons || [];
+  if (P.error || !d || d.status !== 'ok') { state = 'unknown'; head = P.error ? '계좌 상태를 불러오지 못했습니다 (' + P.error + ')' : 'MT5 계좌 상태가 아직 저장되지 않았습니다'; why = []; }
+  else if (age != null && age > P_STALE_MIN) { state = 'unknown'; head = '마지막 계좌 상태가 ' + age + '분 전입니다. MT5가 꺼져 있거나 멈췄을 수 있습니다'; why = lv.reasons && lv.reasons.length ? ['그때 기준: ' + P_NAME[lv.level_name] + ' · ' + lv.reasons.join(' · ')] : []; }
+  else head = state === 'red' ? '과거 강제청산 직전 기록과 닮은 상태' : state === 'amber' ? '과거에 손실이 커졌던 묶음에서 자주 보인 상태'
+    : (lv.positions ? '아래 기준에 해당하지 않음 (안전하다는 뜻은 아님)' : '이 종목에 열린 포지션 없음');
+  $('psub').textContent = (a.server || 'MT5 계좌') + (age != null ? ' · ' + (age < 1 ? '방금' : age + '분 전') + ' 기준' : '');
+  if (chip) {
+    chip.hidden = false; chip.className = 'pchip ' + state;
+    const short = state === 'unknown' ? '내 패턴 확인 불가' : '내 패턴 ' + P_NAME[state] + (why.length ? ' · ' + why[0] : lv.positions ? '' : ' · 포지션 없음');
+    chip.textContent = short; chip.title = [head].concat(why).join(' · ');
   }
-  if (lv.last_stopout_at) {
+  let h = '<div class="plight ' + esc(state) + '" role="status"><span class="dot"></span><div><b>' + esc(P_NAME[state]) + '</b> · ' + esc(head)
+    + (why.length ? '<div class="why">' + why.map(esc).join(' · ') + '</div>' : '') + '</div></div>';
+  if (state !== 'unknown' && lv.last_stopout_at) {
     const m = Math.round((Date.now() - new Date(lv.last_stopout_at).getTime()) / 60000);
-    h += '<div class="warn pwarn">최근 강제청산 ' + (m < 120 ? m + '분' : Math.round(m / 60) + '시간') + ' 전. 과거 기록에서 강제청산 뒤 15분 안 재진입이 절반 가까이였고, 그 뒤 몇 시간 안에 다시 청산된 경우가 여러 번 있었습니다.</div>';
+    h += '<div class="preentry">최근 강제청산 ' + (m < 120 ? m + '분' : Math.round(m / 60) + '시간') + ' 전. 과거 기록에서 강제청산 뒤 15분 안에 다시 들어간 경우가 절반 가까이였고, 그 뒤 몇 시간 안에 다시 청산된 경우가 여러 번 있었습니다.</div>';
   }
-  if (age != null && age > 20) h += '<div class="warn">기준 시각이 ' + age + '분 전입니다. MT5가 꺼져 있거나 갱신 주기가 길면 지금 상태와 다를 수 있습니다.</div>';
-  const rv = d.review;
+  if (state !== 'unknown' && lv.positions) {
+    const bd = lv.buffer_days, x = lv.lots_x || 0, ad = lv.adds_against || 0;
+    h += '<div class="kpis">'
+      + pTile('계좌 여유', bd == null ? (lv.buffer_pts == null ? '순노출 0' : '$' + lv.buffer_pts.toLocaleString('en-US')) : bd + '배',
+              (bd == null ? '' : '하루 변동폭 기준 · ') + (lv.buffer_pts == null ? '양방향 같은 랏' : '$' + lv.buffer_pts.toLocaleString('en-US') + ' 반대로 가면 평가금 0') + ' (증거금 청산은 더 먼저)', bd == null ? '' : bd < 0.25 ? 'red' : bd < 1 ? 'amber' : '')
+      + pTile('랏 배수', x + '배', '열린 랏 ÷ 첫 포지션 랏', x >= 5 ? 'red' : x >= 3 ? 'amber' : '')
+      + pTile('손실 중 추가', ad + '회', '첫 포지션보다 불리한 가격에 같은 방향' + (lv.both_sides ? ' · 양방향 보유' : ''), ad >= 2 ? (lv.both_sides ? 'red' : 'amber') : '')
+      + pTile('열린 포지션', lv.positions + '개', '합 ' + lv.open_lots + '랏 · 순 ' + lv.net_lots + '랏', '') + '</div>';
+  }
+  const rv = d && d.review;
   if (rv && rv.rules) {
-    const rows = P_RULES.map((n) => rv.rules.find((r) => r.rule === n)).filter(Boolean).map((r) => {
+    const rules = P_RULES.map((n) => rv.rules.find((r) => r.rule === n)).filter(Boolean);
+    const now = state === 'unknown' ? [] : rules.filter((r) => pApplies(r.rule, lv));
+    if (now.length) h += '<ul class="prules">' + now.map((r) => '<li class="' + pApplies(r.rule, lv) + '"><span><b>' + esc(r.rule) + '</b> · 과거에 이 상태에 간 묶음 ' + r.reached.toLocaleString()
+      + '개 중 강제청산 ' + pct(r.stopout_share) + ' (도달 안 한 묶음 ' + pct(r.stopout_share_not_reached) + ') · 그때 닫는 쪽이 나았던 비율 ' + pct(r.continue_worse_share) + '</span></li>').join('') + '</ul>';
+    const rows = rules.map((r) => {
       const ci = r.stopout_ci ? ' <span class="muted">(' + pct(r.stopout_ci[0]) + '~' + pct(r.stopout_ci[1]) + ')</span>' : '';
-      return '<tr class="' + (pApplies(r.rule, lv) ? 'pon' : '') + '"><td>' + esc(r.rule) + '</td><td class="num">' + r.reached.toLocaleString() + '</td><td class="num">' + pct(r.stopout_share) + ci + '</td><td class="num">' + pct(r.stopout_share_not_reached) + '</td><td class="num">' + pct(r.continue_worse_share) + '</td><td>' + (r.holds_in_check ? '유지' : '<span class="muted">약함</span>') + '</td></tr>';
+      const on = state === 'unknown' ? '' : pApplies(r.rule, lv);
+      return '<tr class="' + (on ? 'pon-' + on : '') + '"><td>' + esc(r.rule) + '</td><td class="num">' + r.reached.toLocaleString() + '</td><td class="num">' + pct(r.stopout_share) + ci + '</td><td class="num">' + pct(r.stopout_share_not_reached) + '</td><td class="num">' + pct(r.continue_worse_share) + '</td><td>' + (r.holds_in_check ? '유지' : '<span class="muted">약함</span>') + '</td></tr>';
     });
-    const lv3 = (rv.levels || []).map((x) => ({ grey: '회색', amber: '주황', red: '빨강' }[x.level] + ' ' + x.baskets.toLocaleString() + '묶음 중 강제청산 ' + x.stopouts)).join(' · ');
-    h += '<div class="muted" style="margin:10px 0 4px"><b>과거 내 묶음이 이 상태에 도달한 뒤</b>' + (d.review_is_other_account ? ' (' + esc(d.review_server || '') + ' 기록 기준)' : '') + ' · 묶음 ' + rv.baskets.toLocaleString() + '개</div>'
-      + '<div class="scroll"><table><thead><tr><th>상태</th><th>도달 묶음</th><th>강제청산</th><th>미도달 묶음 강제청산</th><th>그때 닫는 쪽이 나았던 비율</th><th>뒤 기간 확인</th></tr></thead><tbody>' + rows.join('') + '</tbody></table></div>'
-      + '<div class="warn">' + esc(lv3) + '. 노란 줄이 지금 해당하는 상태입니다. 강제청산 괄호는 거래일 단위 95% 구간입니다.</div>';
+    const lv3 = (rv.levels || []).map((x) => P_NAME[x.level] + ' ' + x.baskets.toLocaleString() + '묶음 중 강제청산 ' + x.stopouts).join(' · ');
+    h += '<details class="pdetail"><summary>과거 ' + rv.baskets.toLocaleString() + '묶음 기준표' + (d.review_is_other_account ? ' (' + esc(d.review_server || '') + ' 기록)' : '') + (now.length ? ' · 지금 해당 ' + now.length + '/' + rules.length : '') + '</summary>'
+      + '<div class="scroll" style="margin-top:8px"><table><thead><tr><th>상태</th><th class="num">도달 묶음</th><th class="num">강제청산</th><th class="num">미도달 강제청산</th><th class="num">닫는 쪽이 나았던 비율</th><th>뒤 기간</th></tr></thead><tbody>' + rows.join('') + '</tbody></table></div>'
+      + '<div class="warn">' + esc(lv3) + '. 강제청산 괄호는 거래일 단위 95% 구간, "뒤 기간"은 시간순 뒤 1/3에서도 같은 방향이었는지입니다. 기준은 이 기록을 보고 정했기 때문에 앞으로의 거래로 다시 확인해야 합니다.</div></details>';
   }
-  h += '<div class="warn">매수·매도 지시가 아닙니다. 경고 기준은 과거 기록을 보고 정했기 때문에 앞으로의 거래로 다시 확인해야 합니다. 지금 열린 포지션만 보므로 이미 닫은 추가 진입은 세지 않습니다.</div>';
+  h += '<div class="warn">매수·매도 지시가 아닙니다. 지금 열린 포지션만 보므로 이미 닫은 추가 진입은 세지 않습니다.</div>';
   $('pbody').innerHTML = h;
 }
 
 function initJournal() {
+  if ($('pchip')) $('pchip').addEventListener('click', () => $('pcard').scrollIntoView({ behavior: 'smooth', block: 'start' }));
   renderTagChips();
   $('jsave').addEventListener('click', () => {
     const v = $('jcode').value.trim(); if (!v) return;
@@ -951,7 +1030,7 @@ function initJournal() {
     $('jcode').value = ''; loadJournal();
   });
   $('jcode').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('jsave').click(); } });
-  $('jforget').addEventListener('click', () => { try { localStorage.removeItem(TOKEN_KEY); } catch (e) { /* ignore */ } J.entries = []; J.stats = null; if ($('pcard')) $('pcard').hidden = true; if (P.timer) clearInterval(P.timer); jSetState('lock', '접근 코드를 지웠습니다'); drawJournal(); });
+  $('jforget').addEventListener('click', () => { try { localStorage.removeItem(TOKEN_KEY); } catch (e) { /* ignore */ } J.entries = []; J.stats = null; pClear(); jSetState('lock', '접근 코드를 지웠습니다'); drawJournal(); });
   document.querySelectorAll('[data-jside]').forEach((b) => b.addEventListener('click', () => {
     J.side = b.dataset.jside;
     document.querySelectorAll('[data-jside]').forEach((x) => x.classList.toggle('on', x === b));
@@ -1183,20 +1262,21 @@ def render_page(
         ("ma50", "MA50", MA_TOGGLE["50"], True),
         ("ma200", "MA200", MA_TOGGLE["200"], False),
         ("vol", "거래량", "#94a3b8", True),
-        ("hits", "완성 패턴", "#16a34a", True),
-        ("forming", "형성 중", "#dc2626", True),
+        ("hits", "완성 패턴", "#475569", True),
+        ("forming", "형성 중", "#0284c7", True),
         ("trend", "추세선", "#6366f1", False),
         ("sessions", "세션", "#d8a544", True),
         ("events", "경제지표", "#d4a017", True),
     ]
     journal_card = (
-        '<div class="card jrn" id="jcard"><h3><span>내 판단 기록</span><small id="jsub">접근 코드를 입력하면 열립니다</small></h3>'
+        '<div class="card jrn" id="jcard" style="order:5"><h3><span>내 판단 기록</span><small id="jsub">접근 코드를 입력하면 열립니다</small></h3>'
         '<div id="jlock" class="soon"><div class="lock"><input type="password" id="jcode" autocomplete="off" placeholder="접근 코드" aria-label="접근 코드" style="width:180px">'
         '<button type="button" class="act" id="jsave">열기</button></div>'
         '<div class="muted" id="jlockmsg" style="margin-top:8px"></div>'
         '<div class="muted" style="margin-top:6px">운영 토큰(관리 화면에서 쓰는 것과 같은 값)을 이 브라우저에만 저장합니다. 코드 없이는 기록을 쓰거나 읽을 수 없습니다.</div></div>'
         '<div id="jbody" class="jrn-body" hidden>'
         '<div class="kpis" id="jstats"></div>'
+        '<details class="pdetail" id="jformbox" style="margin:10px 0"><summary>+ 새 판단 기록</summary>'
         '<form id="jform" autocomplete="off">'
         '<div class="frow"><span class="seg side" role="group" aria-label="방향">'
         '<button type="button" class="on long" data-jside="long">롱</button><button type="button" data-jside="short">숏</button><button type="button" data-jside="flat">관망</button></span>'
@@ -1216,9 +1296,9 @@ def render_page(
         '<div class="frow"><label class="grow">이유 (한 줄)<input type="text" id="jreason" class="w-reason" maxlength="300" placeholder="왜 이 방향으로 판단했는지"></label></div>'
         '<div class="frow"><span class="muted">태그</span><span id="jtags" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center"></span></div>'
         '<div class="frow"><button class="act" id="jgo" type="submit">판단 기록</button><span class="msg" id="jmsg" role="status"></span></div>'
-        '</form>'
+        '</form></details>'
         '<div id="jlist"></div>'
-        '<details class="notes" style="margin-top:10px"><summary>태그·맥락별 성적</summary><div id="jtagtable" style="margin-top:8px"></div></details>'
+        '<details class="notes" style="margin-top:10px"><summary>적중률·순손익과 태그·맥락별 성적</summary><div id="jtagtable" style="margin-top:8px"></div></details>'
         '<div class="warn">종료 가격을 적지 않으면 스톱·목표·자동 종료 시간 중 먼저 오는 쪽으로 5분봉에서 자동 채점합니다. 한 봉이 스톱과 목표에 모두 닿으면 스톱으로 칩니다. '
         '손익은 슬리피지 1틱(양쪽)과 수수료를 뺀 값이고, 연구소가 그 시각에 본 것은 진입 봉 이전 자료만 씁니다. 주문은 나가지 않습니다. '
         '<button type="button" class="act ghost" id="jforget" style="padding:3px 9px;font-size:11px">이 브라우저의 접근 코드 지우기</button></div>'
@@ -1242,50 +1322,51 @@ def render_page(
   {symbol_buttons}
   <span class="seg" role="group" aria-label="봉 간격">{interval_buttons}</span>
   <span class="chip live" id="live">불러오는 중</span>
+  <button type="button" class="pchip" id="pchip" hidden></button>
   <div class="price"><span class="code" id="code">{html.escape(symbol)}</span><span class="v" id="px">-</span><span class="chip" id="chg"></span></div>
 </div>
 <div class="grid">
   <div class="col">
-    <div class="card">
-      <div class="head"><span id="ctitle">{html.escape(current["name"])}</span><small>휠로 확대 · 드래그로 이동 · 시각은 한국 시간(KST)</small></div>
+    <div class="card" style="order:1">
+      <div class="head"><span id="ctitle">{html.escape(current["name"])}</span><small class="hint">휠로 확대 · 드래그로 이동 · 시각은 한국 시간(KST)</small></div>
       <div class="tools">{toggle_html}</div>
       <div class="chart-box"><div id="chart"></div><div id="tip"></div><div id="veil" class="veil show busy"><div>시세를 불러오는 중</div></div></div>
       <div class="legend">{session_legend}
         <span><i style="background:#d4a017"></i>3성 지표</span>
         <span>흐린 화살표는 표본이 적거나 검정을 못 넘은 패턴, 점선 수평선은 형성 중인 패턴의 확인 가격입니다</span>
       </div>
-      <div class="kpis">
-        <div class="kpi"><div class="k" id="k1">최근 24시간 고가</div><div class="v num" id="hi">-</div></div>
-        <div class="kpi"><div class="k" id="k2">최근 24시간 저가</div><div class="v num" id="lo">-</div></div>
-        <div class="kpi"><div class="k">검정 통과 패턴</div><div class="v num" id="fdr">-</div><div class="sub" id="fdrsub"></div></div>
-        <div class="kpi"><div class="k">통계 방식</div><div class="v s" id="method">-</div><div class="sub" id="methodsub"></div></div>
+      <div class="slim">
+        <span><span class="k" id="k1">24시간 고가</span><span class="v" id="hi">-</span></span>
+        <span><span class="k" id="k2">24시간 저가</span><span class="v" id="lo">-</span></span>
+        <span><span class="k">폭</span><span class="v" id="rg">-</span></span>
+        <span class="muted" id="studyline" style="margin-left:auto"></span>
       </div>
     </div>
-    <div class="card" id="pcard" hidden><h3><span>내 패턴</span><small id="psub">MT5 계좌 기준</small></h3><div id="pbody"></div></div>
     {journal_card}
-    <div class="card">
+    <div class="card" style="order:6">
       <div class="head"><span>최근 신호</span>
         <span class="seg"><button type="button" class="on" data-scope="recent">최근 40봉</button><button type="button" data-scope="all">차트 전체</button></span></div>
       <div class="scroll"><table><thead><tr><th>시각 (KST)</th><th>패턴</th><th>표본</th><th>승률 (보정)</th><th>기준 대비</th><th>신뢰도</th></tr></thead><tbody id="sig"></tbody></table></div>
       <div class="warn">승률은 신호 시점에 결과가 나와 있던 과거 신호만으로 센 뒤 표본 수에 따라 기준 쪽으로 당겨 보정한 값입니다. 신뢰도에 마우스를 올리면 근거와 FDR 결과가 보입니다.</div>
     </div>
-    <div class="card">
+    <div class="card" style="order:7">
       <div class="head"><span>세션과 지표</span>
         <span class="seg"><button type="button" class="on" data-lower="sessions">세션별 고저</button><button type="button" data-lower="events">미국 주요 지표</button></span></div>
       <div class="scroll"><table><thead id="lowhead"></thead><tbody id="low"></tbody></table></div>
     </div>
-    <div class="card" id="rcard"><h3><span>AI 복기</span><small id="rsub">준비 중</small></h3><div id="rbody"><div class="soon">거래일 한국 시간 오전 7시 마감 뒤, 그날 기록한 신호가 어떻게 됐는지<br>세 AI가 토론해 쓴 복기 노트가 여기에 표시됩니다.</div></div></div>
+    <div class="card" id="rcard" style="order:8"><h3><span>AI 복기</span><small id="rsub">준비 중</small></h3><div id="rbody"><div class="soon">거래일 한국 시간 오전 7시 마감 뒤, 그날 기록한 신호가 어떻게 됐는지<br>세 AI가 토론해 쓴 복기 노트가 여기에 표시됩니다.</div></div></div>
   </div>
   <div class="col">
-    <div class="card"><h3><span>지금 판단</span><span id="cnt"></span></h3>
+    <div class="card" id="pcard" hidden style="order:2"><h3><span>내 패턴</span><small id="psub">MT5 계좌 기준</small></h3><div id="pbody"></div></div>
+    <div class="card" style="order:3"><h3><span>지금 판단</span><span id="cnt"></span></h3>
       <div class="verdict" id="verdict">-</div>
       <div class="bar"><b id="bu" style="background:var(--up);width:0"></b><span style="flex:1"></span><b id="bd" style="background:var(--down);width:0"></b></div>
       <div class="row muted" style="border:0;padding-bottom:0"><span>상승 근거</span><span>하락 근거</span></div>
       <div class="warn">패턴 개수가 아니라 각 패턴의 기준 대비 우위로 가중합니다. 검정을 통과하지 못한 패턴은 0.4배, 형성 중인 패턴은 절반으로 셉니다.</div>
     </div>
-    <div class="card"><h3><span>형성 중</span><small>확인 가격까지</small></h3><div id="form"></div></div>
-    <div class="card"><h3><span>실전 기록</span><small>실제로 낸 신호의 성적</small></h3><div class="ledger" id="ledger"></div></div>
-    <div class="card" id="acard"><h3><span>비슷한 과거 차트</span><small id="asub">준비 중</small></h3><div id="abody"><div class="soon">최근 60봉과 가장 닮은 과거 10곳,<br>그 뒤 흐름의 분포가 여기에 표시됩니다.</div></div></div>
+    <div class="card" style="order:4"><h3><span>형성 중</span><small>확인 가격까지</small></h3><div id="form"></div></div>
+    <div class="card" style="order:9"><h3><span>실전 기록</span><small>실제로 낸 신호의 성적</small></h3><div class="ledger" id="ledger"></div></div>
+    <div class="card" id="acard" style="order:10"><h3><span>비슷한 과거 차트</span><small id="asub">준비 중</small></h3><div id="abody"><div class="soon">최근 60봉과 가장 닮은 과거 10곳,<br>그 뒤 흐름의 분포가 여기에 표시됩니다.</div></div></div>
   </div>
 </div>
 <details class="notes"><summary>읽는 법과 한계</summary>
