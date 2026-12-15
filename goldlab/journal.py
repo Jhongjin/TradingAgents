@@ -173,7 +173,8 @@ def clean_entry(raw: Mapping[str, Any], *, now: datetime | None = None, existing
     if has_exit_ts:
         exit_ts = parse_ts(exit_ts_raw)
         exit_price = _number(exit_price_raw, "종료 가격", required=True)
-        if exit_ts <= entry_ts:
+        # an account can open and close inside one second; a hand entry cannot
+        if exit_ts < entry_ts or (exit_ts == entry_ts and not (account_record or base.get("broker"))):
             raise JournalError("종료 시각은 진입 시각 뒤여야 합니다")
         if (exit_ts - now).total_seconds() > FUTURE_SLACK_SECONDS:
             raise JournalError("종료 시각이 미래입니다")
