@@ -105,7 +105,9 @@ def test_full_run_survives_a_failing_step_and_logs_every_step(tmp_path, monkeypa
 
     monkeypatch.setattr(S, "run_step", fake)
     assert S.main(["--symbols", "GC=F,NQ=F"]) == 0
-    assert len(seen) == 2 * len(S.STEPS)                 # the failure did not stop anything
+    once = sum(1 for st in S.STEPS if st.once)
+    assert len(seen) == 2 * len(S.STEPS) - once          # the failure did not stop anything; account-wide steps run once
+    assert [n for _s, n in seen].count("mt5-import") == 1
     text = "".join(p.read_text(encoding="utf-8") for p in tmp_path.glob("goldlab-sync-*.log"))
     assert "이상 2건" in text and not (tmp_path / "x.lock").exists()
 

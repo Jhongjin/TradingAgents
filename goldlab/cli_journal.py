@@ -23,13 +23,29 @@ journal_app = typer.Typer(help="내 매매 일지: MT5 거래 가져오기.", no
 console = Console()
 
 
+def terminal_running() -> bool:
+    """True when an MT5 terminal process is up. ``mt5.initialize`` would launch one otherwise."""
+
+    import subprocess
+
+    try:
+        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq terminal64.exe", "/NH"], capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "terminal64.exe" in out.lower()
+
+
 @journal_app.command("import-mt5")
 def import_mt5_command(
     days: int = typer.Option(90, "--days", min=1, max=390, help="How far back to import."),
     db: bool = typer.Option(False, "--db", help="Store in the database (needs DATABASE_URL)."),
     dry_run: bool = typer.Option(False, "--dry-run", help="Show what would be stored, store nothing."),
     as_json: bool = typer.Option(False, "--json"),
+    if_running: bool = typer.Option(False, "--if-running", help="Do nothing unless the MT5 terminal is already running (connecting would start it)."),
 ) -> None:
+    if if_running and not terminal_running():
+        console.print("MT5 터미널이 꺼져 있어 건너뜁니다")
+        return
     from .journal import merged_bars
     from .mt5_import import plan_import, read_terminal
 

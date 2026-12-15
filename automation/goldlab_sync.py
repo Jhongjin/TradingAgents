@@ -51,11 +51,15 @@ class Step:
     name: str
     args: tuple[str, ...]      # arguments after goldlab_run.py, {symbol} is substituted
     timeout: int               # seconds
+    once: bool = False         # account-wide: runs for the first symbol only
 
 
 STEPS = (
     Step("bars-1m", ("bars", "sync", "--symbol", "{symbol}", "--intervals", "1m"), 600),
     Step("bars-5m-1h", ("bars", "sync", "--symbol", "{symbol}", "--intervals", "5m,1h", "--db"), 600),
+    # the operator's MT5 trades into the journal before the review reads it; read-only, and
+    # skipped quietly when the terminal is not running (it is never started from here)
+    Step("mt5-import", ("journal", "import-mt5", "--days", "30", "--db", "--if-running"), 300, once=True),
     Step("ledger-scan", ("ledger", "scan", "--symbol", "{symbol}", "--interval", "5m", "--last", "800", "--db"), 600),
     Step("ledger-grade", ("ledger", "grade", "--symbol", "{symbol}", "--interval", "5m", "--db"), 600),
     # 586 s on a busy machine, 52 s on an idle one; the 1776 s and 3003 s runs were starved of CPU
@@ -231,8 +235,10 @@ def main(argv: list[str] | None = None) -> int:
     only = {s.strip() for s in ns.only.split(",") if s.strip()}
     steps = [s for s in STEPS if not only or s.name in only]
     if ns.dry_run:
-        for symbol in symbols:
+        for index, symbol in enumerate(symbols):
             for step in steps:
+                if step.once and index:
+                    continue
                 print(symbol, step.name, step.timeout, " ".join(a.format(symbol=symbol) for a in step.args))
         return 0
     if not acquire_lock():
@@ -243,8 +249,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         log(f"==== {stamp()} 시작 PID {os.getpid()} ====")
         env = child_env()
-        for symbol in symbols:
+        for index, symbol in enumerate(symbols):
             for step in steps:
+                if step.once and index:
+                    continue
                 left = deadline - time.monotonic()
                 if left < 30:
                     log(f"[{stamp()}] 건너뜀 {symbol} {step.name}: 전체 제한 {DEADLINE_MINUTES}분 도달")
