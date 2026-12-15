@@ -205,6 +205,8 @@ def clean_entry(raw: Mapping[str, Any], *, now: datetime | None = None, existing
     }
     if base.get("lab") is not None:
         entry["lab"] = base["lab"]
+    if base.get("broker") is not None:
+        entry["broker"] = base["broker"]   # an imported trade keeps the account's own figures
     return entry
 
 
@@ -352,6 +354,7 @@ def grade_entry(entry: Mapping[str, Any], bars: Sequence[Bar], *, now: datetime 
     target = float(entry["target"]) if entry.get("target") else None
     horizon = int(entry.get("horizon_bars") or DEFAULT_HORIZON_BARS)
     manual = bool(entry.get("exit_ts"))
+    broker = entry.get("broker") or None
     exit_manual_ts = parse_ts(entry["exit_ts"]) if manual else None
     long = side != "short"
     sign = 1.0 if long else -1.0
@@ -384,6 +387,8 @@ def grade_entry(entry: Mapping[str, Any], bars: Sequence[Bar], *, now: datetime 
     plan_first = touch[1] if touch else "none"
 
     horizon_done = now.timestamp() >= horizon_ts
+    if broker and not manual:
+        touch, horizon_done = None, False      # an account position closes only when the account says so
     exit_reason, exit_price, exit_at = "open", None, None
     if side == "flat":
         exit_reason = "horizon" if horizon_done else "open"
@@ -432,14 +437,19 @@ def grade_entry(entry: Mapping[str, Any], bars: Sequence[Bar], *, now: datetime 
         return result
 
     mfe, mae = (up_max, down_max) if long else (down_max, up_max)
-    money = spec.multiplier * contracts
+    money = float(broker["usd_per_point"]) if broker else spec.multiplier * contracts
     risk_points = abs(price0 - stop) if stop is not None else None
     risk_usd = risk_points * money if risk_points else None
     mark = exit_price if exit_price is not None else last_close
     gross = (mark - price0) * sign * money
     net = spec.pnl(price0, mark, contracts=contracts, long=long)
-    cost = gross - net
     closed = exit_reason != "open"
+    if broker:
+        charges = float(broker.get("commission") or 0) + float(broker.get("swap") or 0) + float(broker.get("fee") or 0)
+        if closed:
+            gross = float(broker.get("profit") or 0)            # what the account booked, not the chart's estimate
+        net = gross + charges
+    cost = gross - net
     result.update({
         "status": "closed" if closed else "open",
         "result": ("win" if net > 0 else "loss" if net < 0 else "even") if closed else "open",
@@ -463,6 +473,9 @@ def grade_entry(entry: Mapping[str, Any], bars: Sequence[Bar], *, now: datetime 
     })
     if not closed:
         result["unrealized"] = True
+    if broker:
+        result["broker_exit"] = broker.get("exit_kind") if closed else None
+        result["notes"].extend(broker.get("notes") or [])
     if manual and touch:
         result["notes"].append("계획한 " + ("스톱" if plan_first == "stop" else "목표") + " 가격에 먼저 닿은 뒤 직접 종료했습니다")
     if ambiguous:
@@ -667,7 +680,11 @@ def evidence_lines(rows: Sequence[Mapping[str, Any]], *, recent: Mapping[str, An
             head += f", 계획한 스톱 {row['stop']:,}"
         if row.get("target"):
             head += f", 계획한 목표 {row['target']:,}"
-        head += f", {row.get('contracts', 1)}계약."
+        br = row.get("broker")
+        if br:
+            head += f", MT5 {br['broker_symbol']} {br['volume']:g}랏(가격은 선물 기준으로 {br['basis']:+.2f} 옮긴 값, 원래 기록 가격 {br['entry_price']:,})."
+        else:
+            head += f", {row.get('contracts', 1)}계약."
         if row.get("tags"):
             head += " 태그 " + "·".join(row["tags"]) + "."
         if row.get("reason"):
@@ -679,7 +696,9 @@ def evidence_lines(rows: Sequence[Mapping[str, Any]], *, recent: Mapping[str, An
             tail = f" 아직 종료 전입니다. 지금 가격 {g['last_price']:,} 기준 평가손익 {g['net_usd']:+,.2f}달러 (비용 반영)."
         else:
             reason = {"manual": "직접 종료", "stop": "스톱에 닿아 종료", "target": "목표에 닿아 종료", "horizon": "정해 둔 시간이 지나 종료"}[g["exit_reason"]]
-            tail = f" 결과: {reason}, 종료 가격 {g['exit_price']:,}, 비용 뺀 손익 {g['net_usd']:+,.2f}달러"
+            if g.get("broker_exit"):
+                reason = {"stop": "계좌의 스톱 주문으로 종료", "target": "계좌의 목표 주문으로 종료", "stopout": "증거금 부족으로 강제 종료", "manual": "직접 종료"}.get(g["broker_exit"], reason)
+            tail = f" 결과: {reason}, 종료 가격 {g['exit_price']:,}, 비용 뺀 손익 {g['net_usd']:+,.2f}달러" + (" (계좌 기록 기준: 수수료·스왑 포함)" if br else "")
             if g.get("r_net") is not None:
                 tail += f", R {g['r_net']:+.2f}"
             tail += f". 보유 중 유리하게 간 최대 {g['mfe_points']:,}포인트, 불리하게 간 최대 {g['mae_points']:,}포인트."

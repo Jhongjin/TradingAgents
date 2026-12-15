@@ -745,7 +745,7 @@ function renderJournal() {
     else result = '<span class="res ' + g.result + '">' + usd(g.net_usd) + (g.r_net != null ? ' · ' + rtxt(g.r_net) : '') + '</span> <span class="muted">' + esc(EXIT_KO[g.exit_reason] || '') + '</span>';
     const open = J.open.has(e.id);
     return '<tr class="jr" data-jrow="' + esc(e.id) + '" tabindex="0" aria-expanded="' + open + '"><td class="muted num">' + esc(kstShort(e.entry_ts)) + '</td>'
-      + '<td><b class="' + sideCls + '">' + SIDE_KO[e.side] + '</b> <span class="muted">' + esc(sc.label.split(' ')[0]) + ' ×' + e.contracts + '</span></td>'
+      + '<td><b class="' + sideCls + '">' + SIDE_KO[e.side] + '</b> <span class="muted">' + esc(sc.label.split(' ')[0]) + (e.broker ? ' MT5 ' + e.broker.volume + '랏' : ' ×' + e.contracts) + '</span></td>'
       + '<td class="num">' + px(e.entry_price) + (g.exit_price != null && e.side !== 'flat' ? ' → ' + px(g.exit_price) : '') + '</td>'
       + '<td class="num">' + result + '</td>'
       + '<td>' + (e.tags || []).slice(0, 2).map((t) => '<span class="tagchip">' + esc(t) + '</span>').join('') + '</td></tr>' + (open ? entryDetail(e) : '');
@@ -863,7 +863,7 @@ function drawJournalLines() {
     for (const e of J.entries) {
       if (e.symbol !== ST.symbol || e.side === 'flat' || !e.grade || e.grade.status !== 'open') continue;
       const col = e.side === 'long' ? css('--up') : css('--down'), name = SIDE_KO[e.side];
-      J.lines.push(candle.createPriceLine(lineOpts(e.entry_price, col, 0, name + ' 기록 ' + e.contracts + '계약')));
+      J.lines.push(candle.createPriceLine(lineOpts(e.entry_price, col, 0, name + ' 기록 ' + (e.broker ? 'MT5 ' + e.broker.volume + '랏' : e.contracts + '계약'))));
       if (e.stop) J.lines.push(candle.createPriceLine(lineOpts(e.stop, css('--muted'), 2, name + ' 스톱')));
       if (e.target) J.lines.push(candle.createPriceLine(lineOpts(e.target, css('--gold'), 2, name + ' 목표')));
     }
