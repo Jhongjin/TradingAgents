@@ -326,3 +326,169 @@ def compare_start(rows: Sequence[Mapping[str, Any]], keys: Sequence[str]) -> dic
             "rest": sum(1 for r in rest if r["first_features"].get(key, "?") == v) / len(rest) if rest else None,
         } for v in vals]
     return out
+
+
+# --------------------------------------------------------------------------
+# warning levels (grey / amber / red; there is no "safe" colour)
+# --------------------------------------------------------------------------
+# Thresholds were chosen after reading the XM ladder (2025-07..2026-12), so the
+# check-period numbers are not an independent test; new trades are.
+RED_BUFFER_DAYS = 0.25
+AMBER_BUFFER_DAYS = 1.0
+RED_LOTS_X, AMBER_LOTS_X = 5.0, 3.0
+ADDS_AGAINST = 2
+LEVEL_NAMES = ("grey", "amber", "red")
+
+
+def level_of(state: Mapping[str, Any]) -> tuple[int, list[str]]:
+    """(0 grey / 1 amber / 2 red, the reasons that set it), from one step's state."""
+
+    b, adds, lots_x, both = state.get("buffer_days"), state.get("adds_against") or 0, state.get("lots_x") or 0, bool(state.get("both_sides"))
+    red, amber = [], []
+    if b is not None and b < RED_BUFFER_DAYS:
+        red.append(f"계좌 여유가 하루 변동폭의 {b:.2f}배")
+    elif b is not None and b < AMBER_BUFFER_DAYS:
+        amber.append(f"계좌 여유가 하루 변동폭의 {b:.2f}배")
+    if adds >= ADDS_AGAINST and both:
+        red.append(f"손실 중 추가 {adds}회 + 양방향 보유")
+    elif adds >= ADDS_AGAINST:
+        amber.append(f"손실 중 추가 {adds}회")
+    if lots_x >= RED_LOTS_X:
+        red.append(f"열린 랏이 첫 진입의 {lots_x:g}배")
+    elif lots_x >= AMBER_LOTS_X:
+        amber.append(f"열린 랏이 첫 진입의 {lots_x:g}배")
+    if red:
+        return 2, red + amber
+    return (1, amber) if amber else (0, [])
+
+
+def live_state(snapshot: Mapping[str, Any], symbol: str, day_range: float | None) -> dict[str, Any]:
+    """The open positions on ``symbol`` in an account snapshot, read like a basket step.
+
+    Only positions still open are seen, so adds that were already closed inside the
+    same run are not counted; the light can only be lower than the review's.
+    """
+
+    pos = sorted((p for p in snapshot.get("positions", []) if p.get("symbol") == symbol), key=lambda p: (p["time"], p["position_id"]))
+    money = snapshot.get("money") or {}
+    out: dict[str, Any] = {"symbol": symbol, "positions": len(pos), "equity": money.get("equity"), "balance": money.get("balance"),
+                           "margin_level": money.get("margin_level"), "day_range": None if day_range is None else round(day_range, 2)}
+    if not pos:
+        out.update(level=0, level_name=LEVEL_NAMES[0], reasons=[], note="열린 포지션 없음")
+        return out
+    first = pos[0]
+    sign0 = 1 if first["side"] == "long" else -1
+    adds = sum(1 for p in pos[1:] if p["side"] == first["side"] and sign0 * (p["price_open"] - first["price_open"]) < 0)
+    lots = sum(p["volume"] for p in pos)
+    net = sum((1 if p["side"] == "long" else -1) * p["volume"] for p in pos)
+    cs = first.get("contract_size") or 100.0
+    equity = float(money.get("equity") or 0.0)
+    buffer_pts = equity / (abs(net) * cs) if abs(net) > 1e-9 else None
+    state = {
+        "adds_against": adds,
+        "lots_x": round(lots / first["volume"], 2) if first["volume"] else None,
+        "both_sides": len({p["side"] for p in pos}) > 1,
+        "open_lots": round(lots, 2),
+        "net_lots": round(net, 2),
+        "buffer_pts": None if buffer_pts is None else round(buffer_pts, 1),
+        "buffer_days": None if buffer_pts is None or not day_range else round(buffer_pts / day_range, 2),
+        "open_profit": round(sum(p["profit"] + p.get("swap", 0.0) for p in pos), 2),
+        "first_at": first["time"],
+    }
+    lvl, reasons = level_of(state)
+    out.update(state, level=lvl, level_name=LEVEL_NAMES[lvl], reasons=reasons)
+    return out
+
+
+# --------------------------------------------------------------------------
+# the whole review from stored data (journal entries, bars, balance operations)
+# --------------------------------------------------------------------------
+def balance_curve(entries: Sequence[Mapping[str, Any]], balance_ops: Sequence[Mapping[str, Any]]) -> list[tuple[float, float, float]]:
+    """(utc, balance, credit) after each deposit, withdrawal, credit and position close."""
+
+    from .my_patterns import _ts
+
+    events = [(float(o["at"]), float(o["amount"]), o["type"] == 3) for o in balance_ops]
+    if any(o["type"] == "pnl" for o in balance_ops):
+        entries = ()          # the account's own deal money is there already, every symbol
+    for e in entries:
+        b = e.get("broker") or {}
+        if b.get("closed") and e.get("exit_ts"):
+            events.append((_ts(e["exit_ts"]), float(b.get("net_usd") or 0.0), False))
+    events.sort(key=lambda x: x[0])
+    bal = credit = 0.0
+    out = []
+    for t, amount, is_credit in events:
+        if is_credit:
+            credit += amount
+        else:
+            bal += amount
+        out.append((t, round(bal, 2), round(credit, 2)))
+    return out
+
+
+def build_review(entries: Sequence[Mapping[str, Any]], bars_by_symbol: Mapping[str, Sequence], balance_ops: Sequence[Mapping[str, Any]], *, boot: int = 1000) -> dict[str, Any]:
+    from .my_patterns import BarIndex, build, episodes
+
+    decisions = build(entries, bars_by_symbol)
+    if not decisions:
+        return {"baskets": 0}
+    cs: dict[str, list[float]] = defaultdict(list)
+    for e in entries:
+        b = e.get("broker") or {}
+        if b.get("contract_size"):
+            cs[e["symbol"]].append(float(b["contract_size"]))
+    usd_pt = {k: statistics.median(v) for k, v in cs.items()}
+    idx = {s: BarIndex(b) for s, b in bars_by_symbol.items() if b}
+
+    def atr_at(sym, t):
+        i = idx.get(sym)
+        return i.atr(i.before(t)) if i else None
+
+    day_ranges = {s: daily_ranges(b) for s, b in bars_by_symbol.items()}
+
+    def day_range_at(sym, t):
+        return day_range_before(day_ranges.get(sym), t)
+
+    acct = Account(balance_curve(entries, balance_ops), decisions, usd_pt, day_range_at) if balance_ops else None
+    rows = basket_rows(episodes(decisions), usd_pt, atr_at, acct)
+    lad = ladder(rows, boot=boot)
+    levels = []
+    for lvl in range(3):
+        g = [r for r in rows if max(level_of(s)[0] for s in r["steps"]) == lvl]
+        levels.append({"level": LEVEL_NAMES[lvl], "baskets": len(g), "stopouts": sum(1 for r in g if r["stopout"]),
+                       "big_losses": sum(1 for r in g if r["big_loss"]), "sum_usd": round(sum(r["net_usd"] for r in g), 0)})
+    keep = ("rule", "reached", "stopout", "stopout_share", "stopout_ci", "stopout_share_not_reached", "big_loss_share", "sum_usd",
+            "continue_vs_close_median", "continue_vs_close_sum", "continue_worse_share", "holds_in_check", "quarters", "q_by")
+    return {
+        "baskets": len(rows),
+        "from": datetime.fromtimestamp(rows[0]["start"], tz=timezone.utc).isoformat(),
+        "to": datetime.fromtimestamp(rows[-1]["end"], tz=timezone.utc).isoformat(),
+        "stopout_baskets": sum(1 for r in rows if r["stopout"]),
+        "sum_usd": round(sum(r["net_usd"] for r in rows), 0),
+        "has_balance": acct is not None,
+        "base": lad["base"],
+        "levels": levels,
+        "rules": [{k: r[k] for k in keep} for r in lad["rules"]],
+    }
+
+
+def daily_ranges(bars: Sequence) -> tuple[list[str], list[float]]:
+    hl: dict[str, tuple[float, float]] = {}
+    for b in bars:
+        k = _day(b.timestamp.timestamp())
+        h, l = hl.get(k, (b.high, b.low))
+        hl[k] = (max(h, b.high), min(l, b.low))
+    days = sorted(hl)
+    return days, [hl[d][0] - hl[d][1] for d in days]
+
+
+def day_range_before(ranges: tuple[list[str], list[float]] | None, t: float, n: int = 20) -> float | None:
+    """Median high-low of the ``n`` trading days before the one containing ``t``."""
+
+    if not ranges:
+        return None
+    days, rng = ranges
+    k = bisect.bisect_left(days, _day(t))
+    prev = rng[max(0, k - n):k]
+    return statistics.median(prev) if len(prev) >= 5 else None

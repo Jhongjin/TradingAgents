@@ -63,6 +63,12 @@ def import_mt5_command(
         from .mt5_import import save_planned
 
         saved = save_planned(repo, plan["planned"], now=datetime.now(timezone.utc))
+        from .mt5_import import account_snapshot, save_account
+
+        try:
+            saved["account"] = save_account(repo, account_snapshot(terminal))
+        except Exception as exc:  # the trades are stored; a missing accounts table must not undo that
+            saved["account_error"] = exc.__class__.__name__
     by_symbol = Counter(p["raw"]["symbol"] for p in plan["planned"])
     closed = sum(1 for p in plan["planned"] if p["broker"]["closed"])
     summary = {
@@ -91,3 +97,62 @@ def import_mt5_command(
         hours = Counter(v["hours"] for v in weeks.values())
         console.print(f"{sym} 서버 시계: 날짜별 측정 {dict(hours)} (UTC+시간)")
     console.print("저장 안 함(--dry-run)" if dry_run else f"저장: {saved}")
+
+
+@journal_app.command("snapshot-mt5")
+def snapshot_mt5_command(
+    db: bool = typer.Option(False, "--db", help="Store in the database (needs DATABASE_URL)."),
+    if_running: bool = typer.Option(False, "--if-running", help="Do nothing unless the MT5 terminal is already running."),
+    days: int = typer.Option(30, "--days", min=1, max=800, help="How far back to read deposits and withdrawals (merged with the stored ones)."),
+) -> None:
+    """Balance, equity and open positions only, for the chart's "내 패턴" light. No trades are imported."""
+
+    if if_running and not terminal_running():
+        console.print("MT5 터미널이 꺼져 있어 건너뜁니다")
+        return
+    from .mt5_import import account_snapshot, read_account, save_account
+
+    repo = open_repo(db)
+    if repo is None:
+        raise typer.BadParameter("snapshot-mt5 needs the database (--db)")
+    snap = account_snapshot(read_account(days))
+    key = save_account(repo, snap)
+    m = snap["money"]
+    console.print(f"계좌 {snap['server']} 저장({key}): 잔고 {m.get('balance', 0):,.2f} · 평가 {m.get('equity', 0):,.2f} · 열린 포지션 {len(snap['positions'])}개")
+
+
+@journal_app.command("pattern-review")
+def pattern_review_command(
+    db: bool = typer.Option(False, "--db", help="Read and store in the database (needs DATABASE_URL)."),
+    boot: int = typer.Option(1000, "--boot", min=50, max=5000, help="Bootstrap resamples for the intervals."),
+) -> None:
+    """Rebuild the stop-out review for every stored MT5 account and store it with the account. No model is called."""
+
+    from .journal import merged_bars
+    from .my_baskets import build_review
+    from .my_patterns import _ts
+
+    repo = open_repo(db)
+    if repo is None:
+        raise typer.BadParameter("pattern-review needs the database (--db)")
+    accounts = repo.goldlab_account_list()
+    if not accounts:
+        console.print("저장된 계좌가 없습니다. 먼저 journal import-mt5 --db 또는 snapshot-mt5 --db를 실행하세요")
+        return
+    entries = [e for e in repo.goldlab_journal_list(limit=1_000_000) if (e.get("broker") or {}).get("source") == "mt5"]
+    for acct in accounts:
+        mine = [e for e in entries if (e.get("broker") or {}).get("server") == acct.get("server")]
+        if not mine:
+            console.print(f"{acct['account_key']}: 일지에 이 계좌 거래가 없습니다")
+            continue
+        first = min(_ts(e["entry_ts"]) for e in mine)
+        since = datetime.fromtimestamp(first, tz=timezone.utc) - timedelta(days=40)
+        symbols = sorted({e["symbol"] for e in mine})
+        bars = {s: merged_bars(repo, s, since, with_fresh=False) for s in symbols}
+        ops = (repo.goldlab_account_get(acct["account_key"] + ".ops") or {}).get("balance_ops") or acct.get("balance_ops") or []
+        review = build_review(mine, bars, ops, boot=boot)
+        review["built_at"] = datetime.now(timezone.utc).isoformat()
+        payload = {k: v for k, v in acct.items() if k not in ("account_key", "updated_at", "balance_ops")}
+        payload["review"] = review
+        repo.goldlab_account_save(acct["account_key"], payload)
+        console.print(f"{acct['account_key']}: 묶음 {review['baskets']:,}개 · 강제청산 묶음 {review.get('stopout_baskets', 0)} · 잔고 기록 {'있음' if review.get('has_balance') else '없음'}")

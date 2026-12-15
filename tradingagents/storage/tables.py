@@ -521,3 +521,15 @@ goldlab_journal = Table(
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
 )
+
+
+# The latest state of each MT5 account the journal imports from: balance, equity,
+# open positions, deposits and withdrawals, and the stop-out review. Keyed by the
+# server name's slug; no account number is stored. Private like goldlab_journal.
+goldlab_accounts = Table(
+    "goldlab_accounts",
+    goldlab_metadata,
+    Column("account_key", String(64), primary_key=True),
+    Column("payload_json", JSON, nullable=False, default=dict),
+    Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+)

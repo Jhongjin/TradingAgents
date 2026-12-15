@@ -249,6 +249,7 @@ def basis_at(utc_epoch: int, broker_by_utc: Mapping[int, float], lab_by_utc: Map
 # --------------------------------------------------------------------------
 # position -> journal entry
 # --------------------------------------------------------------------------
+OPS_SUFFIX = ".ops"
 LEGACY_SERVER = "infinox"     # the first account imported (12-15) keeps its plain ``mt5-<position>`` ids
 
 
@@ -260,6 +261,82 @@ def entry_id(position_id: int, server: str | None = None) -> str:
         return f"{ID_PREFIX}{position_id}"
     slug = "".join(ch if ch.isalnum() else "-" for ch in srv).strip("-")
     return f"{ID_PREFIX}{slug}-{position_id}"
+
+
+def account_key(server: str | None) -> str:
+    srv = (server or "").strip().lower()
+    return "".join(ch if ch.isalnum() else "-" for ch in srv).strip("-")[:64] or "unknown"
+
+
+def eet_offset_hours(server_epoch: int) -> int:
+    """UTC+3 in EU summer time, else UTC+2: the clock most MT5 servers (XM, Infinox) keep."""
+
+    t = datetime.fromtimestamp(server_epoch, tz=timezone.utc)
+
+    def last_sunday(month: int) -> datetime:
+        d = datetime(t.year, month, 31, 1, tzinfo=timezone.utc)
+        return d - timedelta(days=(d.weekday() + 1) % 7)
+
+    return 3 if last_sunday(3) <= t - timedelta(hours=2) < last_sunday(10) else 2
+
+
+def account_snapshot(terminal: Mapping[str, Any]) -> dict[str, Any]:
+    """Pure: what the chart's "내 패턴" panel needs. No account number; times in UTC.
+
+    ``balance_ops`` rebuild the balance over time: deposits, withdrawals and credits one
+    by one, and the money every trade deal made (all symbols, also those the journal does
+    not import) summed per 5-minute bucket. Server times are moved to UTC with the EU
+    summer-time rule when the live clock is UTC+2/+3, else with the live offset.
+    """
+
+    live = int(terminal.get("live_offset", 2))
+
+    def to_utc(server_t: int) -> int:
+        return server_t - 3600 * (eet_offset_hours(server_t) if live in (2, 3) else live)
+
+    balance_ops = []
+    pnl: dict[int, float] = defaultdict(float)
+    for d in terminal.get("deals", ()):
+        kind = int(_get(d, "type"))
+        at = to_utc(int(_get(d, "time")))
+        if kind in (DEAL_BUY, DEAL_SELL):
+            pnl[at - at % BAR] += float(_get(d, "profit")) + float(_get(d, "commission")) + float(_get(d, "swap")) + float(_get(d, "fee"))
+            continue
+        balance_ops.append({"ticket": int(_get(d, "ticket")), "at": at, "type": kind, "amount": round(float(_get(d, "profit")), 2)})
+    # one op per 5-minute bucket; the negative bucket time is its id, so reruns replace rather than add.
+    # The oldest bucket may be cut by the read window, so it is left to the run that saw it whole.
+    if pnl:
+        pnl.pop(min(pnl))
+    balance_ops += [{"ticket": -t, "at": t, "type": "pnl", "amount": round(v, 2)} for t, v in pnl.items() if abs(v) >= 0.005]
+    read_at = terminal.get("read_at")
+    return {
+        "server": terminal["account"].get("server"),
+        "mode": terminal["account"].get("mode"),
+        "currency": terminal["account"].get("currency"),
+        "money": dict(terminal.get("money") or {}),
+        "positions": [{**p, "time": to_utc(p["time"])} for p in terminal.get("live_positions", ())],
+        "read_at": read_at.isoformat() if isinstance(read_at, datetime) else read_at,
+        "balance_ops": balance_ops,
+    }
+
+
+def save_account(repo: Any, snapshot: Mapping[str, Any]) -> str:
+    """Store the snapshot under the server's key; balance operations go to ``<key>.ops``, merged by id.
+
+    The ops row is large (one entry per 5-minute bucket with trades) and only the
+    review reads it, so the panel's request does not carry it.
+    """
+
+    key = account_key(snapshot.get("server"))
+    stored_ops = (repo.goldlab_account_get(key + OPS_SUFFIX) or {}).get("balance_ops", [])
+    ops = {int(o["ticket"]): o for o in stored_ops if o.get("type") != "other"}
+    ops.update({int(o["ticket"]): o for o in snapshot.get("balance_ops", [])})
+    repo.goldlab_account_save(key + OPS_SUFFIX, {"server": snapshot.get("server"), "balance_ops": sorted(ops.values(), key=lambda o: (o["at"], o["ticket"]))})
+    stored = repo.goldlab_account_get(key) or {}
+    payload = {k: v for k, v in stored.items() if k not in ("account_key", "updated_at", "balance_ops")}
+    payload.update({k: v for k, v in snapshot.items() if k != "balance_ops"})
+    repo.goldlab_account_save(key, payload)
+    return key
 
 
 def to_raw_entry(pos: Position, *, offset_hours: int, offset_source: str, basis: float, basis_bars: int, account: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -371,14 +448,69 @@ def read_terminal(days: int, *, lab_closes: Mapping[str, Mapping[int, float]] | 
                 stops[pid] = (float(order.sl) or None, float(order.tp) or None)
         for p in live:
             stops[int(p.ticket)] = (float(p.sl) or None, float(p.tp) or None)
+        money = {k: float(getattr(account, k, 0.0) or 0.0) for k in ("balance", "equity", "credit", "margin", "margin_free", "margin_level", "profit")}
+        money["leverage"] = int(getattr(account, "leverage", 0) or 0)
+        live_positions = [{
+            "position_id": int(p.ticket), "broker_symbol": p.symbol, "symbol": lab_symbol(p.symbol),
+            "side": "long" if int(p.type) == 0 else "short", "volume": float(p.volume),
+            "price_open": float(p.price_open), "price_current": float(p.price_current),
+            "profit": float(p.profit), "swap": float(p.swap), "time": int(p.time),
+            "contract_size": contract_sizes.get(p.symbol), "sl": float(p.sl) or None,
+        } for p in live]
         return {
             "account": {"server": account.server, "mode": mode, "currency": account.currency},
+            "money": money,
+            "live_positions": live_positions,
+            "read_at": now,
             "deals": deals,
             "contract_sizes": contract_sizes,
             "rates": rates,
             "stops": stops,
             "live_offset": live_offset if live_offset is not None else 2,
             "window_start": now - timedelta(days=days),
+        }
+    finally:
+        mt5.shutdown()
+
+
+def read_account(days: int = 30) -> dict[str, Any]:
+    """Only the account: money, open positions, deposits and withdrawals. Fast enough to run every few minutes."""
+
+    import time
+
+    import MetaTrader5 as mt5
+
+    if not mt5.initialize():
+        raise RuntimeError(f"MT5에 연결하지 못했습니다(터미널이 켜져 있고 로그인돼 있어야 합니다): {mt5.last_error()}")
+    try:
+        account = mt5.account_info()
+        mode = {0: "demo", 1: "contest", 2: "real"}.get(int(account.trade_mode), str(account.trade_mode))
+        now = datetime.now(timezone.utc)
+        deals = list(mt5.history_deals_get(now - timedelta(days=days), now + timedelta(days=2)) or ())
+        live = list(mt5.positions_get() or ())
+        sizes, live_offset = {}, None
+        for p in live:
+            if p.symbol not in sizes:
+                info = mt5.symbol_info(p.symbol)
+                sizes[p.symbol] = float(info.trade_contract_size) if info else None
+                tick = mt5.symbol_info_tick(p.symbol)
+                if tick is not None and live_offset is None and abs(tick.time - time.time()) < 6 * 3600:
+                    live_offset = round((tick.time - time.time()) / 3600)
+        money = {k: float(getattr(account, k, 0.0) or 0.0) for k in ("balance", "equity", "credit", "margin", "margin_free", "margin_level", "profit")}
+        money["leverage"] = int(getattr(account, "leverage", 0) or 0)
+        return {
+            "account": {"server": account.server, "mode": mode, "currency": account.currency},
+            "money": money,
+            "live_positions": [{
+                "position_id": int(p.ticket), "broker_symbol": p.symbol, "symbol": lab_symbol(p.symbol),
+                "side": "long" if int(p.type) == 0 else "short", "volume": float(p.volume),
+                "price_open": float(p.price_open), "price_current": float(p.price_current),
+                "profit": float(p.profit), "swap": float(p.swap), "time": int(p.time),
+                "contract_size": sizes.get(p.symbol), "sl": float(p.sl) or None,
+            } for p in live],
+            "read_at": now,
+            "deals": deals,
+            "live_offset": live_offset if live_offset is not None else 2,
         }
     finally:
         mt5.shutdown()

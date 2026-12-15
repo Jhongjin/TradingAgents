@@ -40,6 +40,7 @@ from .tables import (
     analysis_refresh_requests,
     backtest_runs,
     cached_payloads,
+    goldlab_accounts,
     goldlab_bars,
     goldlab_journal,
     goldlab_metadata,
@@ -1469,6 +1470,29 @@ class StorageRepository:
     def goldlab_journal_delete(self, entry_id: str) -> bool:
         with self.engine.begin() as conn:
             return bool(conn.execute(delete(goldlab_journal).where(goldlab_journal.c.entry_id == entry_id)).rowcount)
+
+    def goldlab_account_get(self, account_key: str) -> dict[str, Any] | None:
+        with self.engine.begin() as conn:
+            row = conn.execute(select(goldlab_accounts.c.payload_json, goldlab_accounts.c.updated_at).where(goldlab_accounts.c.account_key == account_key)).first()
+        return {**dict(row[0] or {}), "account_key": account_key, "updated_at": row[1]} if row else None
+
+    def goldlab_account_list(self) -> list[dict[str, Any]]:
+        """Every stored account, most recently updated first (not the large ``<key>.ops`` rows)."""
+
+        with self.engine.begin() as conn:
+            rows = conn.execute(
+                select(goldlab_accounts.c.account_key, goldlab_accounts.c.payload_json, goldlab_accounts.c.updated_at)
+                .where(goldlab_accounts.c.account_key.not_like("%.ops"))
+                .order_by(desc(goldlab_accounts.c.updated_at))
+            ).all()
+        return [{**dict(payload or {}), "account_key": key, "updated_at": at} for key, payload, at in rows]
+
+    def goldlab_account_save(self, account_key: str, payload: Mapping[str, Any]) -> None:
+        values = {"payload_json": dict(payload), "updated_at": datetime.now(timezone.utc)}
+        with self.engine.begin() as conn:
+            hit = conn.execute(update(goldlab_accounts).where(goldlab_accounts.c.account_key == account_key).values(**values))
+            if not hit.rowcount:
+                conn.execute(insert(goldlab_accounts).values(account_key=account_key, **values))
 
     def get_member_preferences(self, user_id: str) -> dict[str, Any] | None:
         """Display preferences for one member, or None when never saved."""

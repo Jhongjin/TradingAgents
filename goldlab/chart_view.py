@@ -123,6 +123,13 @@ svg.fan .fm { fill:none; stroke:var(--fg); stroke-width:2.4; }
 .notes summary { cursor:pointer; font-weight:600; }
 .notes p { margin:8px 0 0; }
 .warn { color:var(--muted); font-size:11px; margin-top:6px; }
+.plight { display:flex; align-items:center; gap:10px; border:1px solid var(--line); border-radius:10px; padding:10px 12px; margin-bottom:8px; }
+.plight .dot { width:14px; height:14px; border-radius:50%; flex:none; background:var(--muted); }
+.plight.amber .dot { background:#d97706; } .plight.red .dot { background:#dc2626; }
+.plight.amber { border-color:#d97706; } .plight.red { border-color:#dc2626; }
+.pwarn { color:#dc2626 !important; }
+.plight b { font-size:14px; } .plight .why { font-size:12px; color:var(--muted); }
+tr.pon td { background:var(--gold-bg); }
 .rev h4 { margin:14px 0 4px; font-size:12px; font-weight:700; }
 .rev h4:first-child { margin-top:0; }
 .rev ul { margin:0; padding-left:18px; line-height:1.65; }
@@ -645,6 +652,7 @@ async function loadJournal() {
     const data = await jfetch('GET', '?limit=300&symbol=' + encodeURIComponent(ST.symbol) + (first ? '&since=' + encodeURIComponent(first) : ''));
     J.entries = data.entries || []; J.stats = data.stats; if (data.tags) J.tags = data.tags;
     jSetState('ready'); renderJournal(); renderJournalPrefill(); drawJournal();
+    loadPattern().catch(() => {});
   } catch (error) {
     if (error.status === 401 || error.status === 403) { jSetState('lock', '접근 코드가 맞지 않습니다'); return; }
     if (error.status === 503) { jSetState('lock', '저장소가 아직 준비되지 않았습니다: ' + error.message); return; }
@@ -878,6 +886,63 @@ function drawJournalLines() {
   drawDraft();
 }
 
+
+// ---------- my pattern: the light for the open positions, and how my past baskets ended ----------
+const P = { timer: null, data: null };
+const P_RULES = ['역행 물타기 2회 이상', '물타기 2회 이상 + 양방향', '열린 랏이 첫 진입의 3배 이상', '열린 랏이 첫 진입의 5배 이상', '계좌 여유: 하루 변동폭 1배 미만', '계좌 여유: 하루 변동폭 1/4 미만'];
+function pApplies(rule, lv) {
+  const b = lv.buffer_days, a = lv.adds_against || 0, x = lv.lots_x || 0;
+  return { '역행 물타기 2회 이상': a >= 2, '물타기 2회 이상 + 양방향': a >= 2 && lv.both_sides, '열린 랏이 첫 진입의 3배 이상': x >= 3, '열린 랏이 첫 진입의 5배 이상': x >= 5,
+           '계좌 여유: 하루 변동폭 1배 미만': b != null && b < 1, '계좌 여유: 하루 변동폭 1/4 미만': b != null && b < 0.25 }[rule] || false;
+}
+async function loadPattern() {
+  if (!jToken() || !$('pcard')) return;
+  try {
+    const r = await fetch('/api/admin/lab/gold/my-pattern?symbol=' + encodeURIComponent(ST.symbol), { cache: 'no-store', headers: { 'X-TradingAgents-Worker-Token': jToken() } });
+    if (!r.ok) { $('pcard').hidden = true; return; }
+    P.data = await r.json(); renderPattern();
+  } catch (e) { /* the panel is optional */ }
+  if (P.timer) clearInterval(P.timer);
+  P.timer = setInterval(() => { loadPattern().catch(() => {}); }, 60000);
+}
+function renderPattern() {
+  const d = P.data, card = $('pcard'); if (!d || !card) return;
+  card.hidden = false;
+  if (d.status !== 'ok') { $('pbody').innerHTML = '<div class="soon">MT5 계좌 상태가 아직 저장되지 않았습니다.<br>MT5를 켠 채로 거래 가져오기가 한 번 돌면 여기에 표시됩니다.</div>'; return; }
+  const lv = d.live || {}, a = d.account || {};
+  const name = { grey: '회색', amber: '주황', red: '빨강' }[lv.level_name] || '회색';
+  const head = lv.level_name === 'red' ? '과거 강제청산 직전 기록과 닮은 상태' : lv.level_name === 'amber' ? '과거에 손실이 커졌던 묶음에서 자주 보인 상태' : (lv.positions ? '아래 기준에 해당하지 않음 (안전하다는 뜻은 아님)' : '이 종목에 열린 포지션 없음');
+  const age = a.read_at ? Math.round((Date.now() - new Date(a.read_at).getTime()) / 60000) : null;
+  $('psub').textContent = (a.server || '') + (age != null ? ' · ' + (age < 1 ? '방금' : age + '분 전') + ' 기준' : '');
+  let h = '<div class="plight ' + esc(lv.level_name || 'grey') + '"><span class="dot"></span><div><b>' + name + '</b> · ' + esc(head)
+    + (lv.reasons && lv.reasons.length ? '<div class="why">' + lv.reasons.map(esc).join(' · ') + '</div>' : '') + '</div></div>';
+  if (lv.positions) {
+    const buf = lv.buffer_pts == null ? '순노출 0 (양방향 같은 랏)' : '$' + lv.buffer_pts.toLocaleString('en-US') + (lv.buffer_days != null ? ' · 하루 변동폭 ' + lv.buffer_days + '배' : '');
+    h += '<div class="kpis">' + statBox('열린 포지션', lv.positions + '개', '합 ' + lv.open_lots + '랏 · 순 ' + lv.net_lots + '랏' + (lv.both_sides ? ' · 양방향' : ''))
+      + statBox('계좌 여유', buf, '평가금이 0이 되는 반대 방향 거리 (증거금 청산은 더 먼저)')
+      + statBox('손실 중 추가', (lv.adds_against || 0) + '회', '첫 포지션보다 불리한 가격에 같은 방향')
+      + statBox('랏 배수', (lv.lots_x || 0) + '배', '열린 랏 ÷ 첫 포지션 랏') + '</div>';
+  }
+  if (lv.last_stopout_at) {
+    const m = Math.round((Date.now() - new Date(lv.last_stopout_at).getTime()) / 60000);
+    h += '<div class="warn pwarn">최근 강제청산 ' + (m < 120 ? m + '분' : Math.round(m / 60) + '시간') + ' 전. 과거 기록에서 강제청산 뒤 15분 안 재진입이 절반 가까이였고, 그 뒤 몇 시간 안에 다시 청산된 경우가 여러 번 있었습니다.</div>';
+  }
+  if (age != null && age > 20) h += '<div class="warn">기준 시각이 ' + age + '분 전입니다. MT5가 꺼져 있거나 갱신 주기가 길면 지금 상태와 다를 수 있습니다.</div>';
+  const rv = d.review;
+  if (rv && rv.rules) {
+    const rows = P_RULES.map((n) => rv.rules.find((r) => r.rule === n)).filter(Boolean).map((r) => {
+      const ci = r.stopout_ci ? ' <span class="muted">(' + pct(r.stopout_ci[0]) + '~' + pct(r.stopout_ci[1]) + ')</span>' : '';
+      return '<tr class="' + (pApplies(r.rule, lv) ? 'pon' : '') + '"><td>' + esc(r.rule) + '</td><td class="num">' + r.reached.toLocaleString() + '</td><td class="num">' + pct(r.stopout_share) + ci + '</td><td class="num">' + pct(r.stopout_share_not_reached) + '</td><td class="num">' + pct(r.continue_worse_share) + '</td><td>' + (r.holds_in_check ? '유지' : '<span class="muted">약함</span>') + '</td></tr>';
+    });
+    const lv3 = (rv.levels || []).map((x) => ({ grey: '회색', amber: '주황', red: '빨강' }[x.level] + ' ' + x.baskets.toLocaleString() + '묶음 중 강제청산 ' + x.stopouts)).join(' · ');
+    h += '<div class="muted" style="margin:10px 0 4px"><b>과거 내 묶음이 이 상태에 도달한 뒤</b>' + (d.review_is_other_account ? ' (' + esc(d.review_server || '') + ' 기록 기준)' : '') + ' · 묶음 ' + rv.baskets.toLocaleString() + '개</div>'
+      + '<div class="scroll"><table><thead><tr><th>상태</th><th>도달 묶음</th><th>강제청산</th><th>미도달 묶음 강제청산</th><th>그때 닫는 쪽이 나았던 비율</th><th>뒤 기간 확인</th></tr></thead><tbody>' + rows.join('') + '</tbody></table></div>'
+      + '<div class="warn">' + esc(lv3) + '. 노란 줄이 지금 해당하는 상태입니다. 강제청산 괄호는 거래일 단위 95% 구간입니다.</div>';
+  }
+  h += '<div class="warn">매수·매도 지시가 아닙니다. 경고 기준은 과거 기록을 보고 정했기 때문에 앞으로의 거래로 다시 확인해야 합니다. 지금 열린 포지션만 보므로 이미 닫은 추가 진입은 세지 않습니다.</div>';
+  $('pbody').innerHTML = h;
+}
+
 function initJournal() {
   renderTagChips();
   $('jsave').addEventListener('click', () => {
@@ -886,7 +951,7 @@ function initJournal() {
     $('jcode').value = ''; loadJournal();
   });
   $('jcode').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('jsave').click(); } });
-  $('jforget').addEventListener('click', () => { try { localStorage.removeItem(TOKEN_KEY); } catch (e) { /* ignore */ } J.entries = []; J.stats = null; jSetState('lock', '접근 코드를 지웠습니다'); drawJournal(); });
+  $('jforget').addEventListener('click', () => { try { localStorage.removeItem(TOKEN_KEY); } catch (e) { /* ignore */ } J.entries = []; J.stats = null; if ($('pcard')) $('pcard').hidden = true; if (P.timer) clearInterval(P.timer); jSetState('lock', '접근 코드를 지웠습니다'); drawJournal(); });
   document.querySelectorAll('[data-jside]').forEach((b) => b.addEventListener('click', () => {
     J.side = b.dataset.jside;
     document.querySelectorAll('[data-jside]').forEach((x) => x.classList.toggle('on', x === b));
@@ -1196,6 +1261,7 @@ def render_page(
         <div class="kpi"><div class="k">통계 방식</div><div class="v s" id="method">-</div><div class="sub" id="methodsub"></div></div>
       </div>
     </div>
+    <div class="card" id="pcard" hidden><h3><span>내 패턴</span><small id="psub">MT5 계좌 기준</small></h3><div id="pbody"></div></div>
     {journal_card}
     <div class="card">
       <div class="head"><span>최근 신호</span>
