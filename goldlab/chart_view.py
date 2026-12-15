@@ -606,7 +606,9 @@ const J = { entries: [], stats: null, tags: ['추세추종', '역추세', '돌�
             dirty: { price: false, time: false }, open: new Set(), lines: [], draft: [], state: 'lock', timer: null, busy: false };
 const jToken = () => { try { return (localStorage.getItem(TOKEN_KEY) || '').trim(); } catch (e) { return ''; } };
 const SIDE_KO = { long: '롱', short: '숏', flat: '관망' };
-const EXIT_KO = { manual: '직접 종료', stop: '스톱', target: '목표', horizon: '시간 종료', open: '진행 중' };
+const EXIT_KO = { manual: '직접 종료', stop: '스톱', target: '목표', horizon: '시간 종료', open: '진행 중', stopout: '강제청산' };
+// an MT5 trade says how the account closed it; the chart's own reading is only for hand-made entries
+const exitKo = (g) => EXIT_KO[(g && g.broker_exit) || (g && g.exit_reason)] || '';
 const usd = (v) => (v == null ? '-' : (v < 0 ? '-$' : '+$') + Math.abs(v).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 0 }));
 const rtxt = (v) => (v == null ? '' : (v > 0 ? '+' : '') + v.toFixed(2) + 'R');
 const kstInput = (d) => new Date(d).toLocaleString('sv-SE', { timeZone: 'Asia/Seoul' }).replace(' ', 'T').slice(0, 16);
@@ -638,7 +640,9 @@ function jSetState(state, note) {
 async function loadJournal() {
   if (!jToken()) { jSetState('lock', ''); return; }
   try {
-    const data = await jfetch('GET', '?limit=60');
+    // the newest entries plus every entry inside the bars on screen (an imported account history is thousands long)
+    const f = ST.frame, first = f && f.bars.length ? new Date((f.bars[0][0] - KST_SHIFT) * 1000).toISOString() : null;
+    const data = await jfetch('GET', '?limit=300&symbol=' + encodeURIComponent(ST.symbol) + (first ? '&since=' + encodeURIComponent(first) : ''));
     J.entries = data.entries || []; J.stats = data.stats; if (data.tags) J.tags = data.tags;
     jSetState('ready'); renderJournal(); renderJournalPrefill(); drawJournal();
   } catch (error) {
@@ -684,7 +688,7 @@ function renderJournalStats() {
   $('jstats').innerHTML = statBox('종료한 판단', t.n + '건', '진행 중 ' + t.open + ' · 관망 ' + t.watch)
     + statBox('적중률', t.hit_rate == null ? '-' : pct(t.hit_rate), t.n ? t.wins + '/' + t.n + '건 이익' : '아직 없음')
     + statBox('평균 R', t.avg_r == null ? '-' : rtxt(t.avg_r), 'R = 비용 뺀 손익 / 스톱까지 위험 (' + t.r_n + '건)', pnlCls(t.avg_r))
-    + statBox('순손익 (비용 후)', usd(t.net_usd), '슬리피지 1틱 양쪽 + 수수료', pnlCls(t.net_usd));
+    + statBox('순손익 (비용 후)', usd(t.net_usd), J.entries.length && J.entries.every((e) => e.broker) ? '계좌 기록 기준 (수수료·스왑 포함)' : J.entries.some((e) => e.broker) ? 'MT5 거래는 계좌 기록, 직접 기록은 슬리피지 1틱 양쪽 + 수수료' : '슬리피지 1틱 양쪽 + 수수료', pnlCls(t.net_usd));
   const rows = [];
   for (const [tag, b] of Object.entries(s.by_tag || {})) rows.push(bucketRow('# ' + tag, b));
   const tr = { with: '추세 태그와 같은 방향', against: '추세 태그와 반대 방향', range: '추세 태그 횡보' };
@@ -742,7 +746,7 @@ function renderJournal() {
     let result;
     if (e.side === 'flat') result = '<span class="muted">관망' + (g.status === 'closed' && g.move_points != null ? ' · 이후 ' + (g.move_points > 0 ? '+' : '') + px(g.move_points) : ' · 진행 중') + '</span>';
     else if (g.status === 'open') result = '<span class="muted">진행 중 </span><span class="' + pnlCls(g.net_usd) + '">' + usd(g.net_usd) + (g.r_net != null ? ' · ' + rtxt(g.r_net) : '') + '</span>';
-    else result = '<span class="res ' + g.result + '">' + usd(g.net_usd) + (g.r_net != null ? ' · ' + rtxt(g.r_net) : '') + '</span> <span class="muted">' + esc(EXIT_KO[g.exit_reason] || '') + '</span>';
+    else result = '<span class="res ' + g.result + '">' + usd(g.net_usd) + (g.r_net != null ? ' · ' + rtxt(g.r_net) : '') + '</span> <span class="muted">' + esc(exitKo(g)) + '</span>';
     const open = J.open.has(e.id);
     return '<tr class="jr" data-jrow="' + esc(e.id) + '" tabindex="0" aria-expanded="' + open + '"><td class="muted num">' + esc(kstShort(e.entry_ts)) + '</td>'
       + '<td><b class="' + sideCls + '">' + SIDE_KO[e.side] + '</b> <span class="muted">' + esc(sc.label.split(' ')[0]) + (e.broker ? ' MT5 ' + e.broker.volume + '랏' : ' ×' + e.contracts) + '</span></td>'
@@ -850,7 +854,10 @@ function journalMarkers() {
     else out.push({ time: t, position: 'aboveBar', shape: 'circle', color: muted, size: 1, text: '관망' });
     if (e.side !== 'flat' && g.status === 'closed' && g.exit_ts) {
       const x = barTimeFor(new Date(g.exit_ts).getTime() / 1000);
-      if (x != null) out.push({ time: x, position: e.side === 'long' ? 'aboveBar' : 'belowBar', shape: 'circle', color: win, size: 0.9, text: EXIT_KO[g.exit_reason] });
+      if (x != null) {
+        const so = g.broker_exit === 'stopout';
+        out.push({ time: x, position: e.side === 'long' ? 'aboveBar' : 'belowBar', shape: so ? 'square' : 'circle', color: so ? down : win, size: so ? 1.3 : 0.9, text: exitKo(g) });
+      }
     }
   }
   return out;
@@ -968,6 +975,7 @@ async function load() {
   ST.frame = frame; veil(null); renderAll();
   try { if (!chart) await chartReady; applyFrame(frame, 'reset'); }
   catch (error) { veil('error', '차트를 그리지 못했습니다 (' + ((error && error.message) || error) + ')'); console.warn(error); return; }
+  if (J.state === 'ready' && !J.busy) loadJournal().catch(() => {});   // the entries of the bars now on screen
   schedule();
   if (DATA.data_url) refreshQuote().catch(failed);
 }

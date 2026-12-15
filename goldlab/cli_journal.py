@@ -37,7 +37,7 @@ def terminal_running() -> bool:
 
 @journal_app.command("import-mt5")
 def import_mt5_command(
-    days: int = typer.Option(90, "--days", min=1, max=390, help="How far back to import."),
+    days: int = typer.Option(90, "--days", min=1, max=800, help="How far back to import."),
     db: bool = typer.Option(False, "--db", help="Store in the database (needs DATABASE_URL)."),
     dry_run: bool = typer.Option(False, "--dry-run", help="Show what would be stored, store nothing."),
     as_json: bool = typer.Option(False, "--json"),

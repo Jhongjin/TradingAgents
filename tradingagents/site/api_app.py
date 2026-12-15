@@ -1653,15 +1653,21 @@ def create_app(
         request: Request,
         symbol: Annotated[str | None, Query(max_length=8)] = None,
         limit: Annotated[int, Query(ge=1, le=300)] = 60,
+        since: Annotated[str | None, Query(max_length=40)] = None,
         x_tradingagents_worker_token: Annotated[str | None, Header(alias="X-TradingAgents-Worker-Token")] = None,
     ) -> Response:
         _require_operator(request, x_tradingagents_worker_token)
         repo = _journal_repo(request)
-        from goldlab.journal import LAB_SYMBOLS, graded_list
+        from goldlab.journal import LAB_SYMBOLS, graded_list, parse_ts
 
         if symbol and symbol not in LAB_SYMBOLS:
             raise HTTPException(status_code=400, detail="unsupported symbol")
-        payload = _journal_call(lambda: graded_list(repo, symbol, limit=limit))
+        try:
+            since_at = parse_ts(since) if since else None
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="bad since") from None
+        # entries inside the chart's bars (newest ``limit``), so an imported history does not hide what is on screen
+        payload = _journal_call(lambda: graded_list(repo, symbol, limit=limit, since=since_at))
         return Response(
             json.dumps(payload, ensure_ascii=False, default=str),
             media_type="application/json",

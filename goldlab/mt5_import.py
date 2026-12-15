@@ -22,6 +22,7 @@ explicitly:
 
 from __future__ import annotations
 
+import bisect
 import math
 import statistics
 from collections import Counter, defaultdict
@@ -248,8 +249,17 @@ def basis_at(utc_epoch: int, broker_by_utc: Mapping[int, float], lab_by_utc: Map
 # --------------------------------------------------------------------------
 # position -> journal entry
 # --------------------------------------------------------------------------
-def entry_id(position_id: int) -> str:
-    return f"{ID_PREFIX}{position_id}"
+LEGACY_SERVER = "infinox"     # the first account imported (12-15) keeps its plain ``mt5-<position>`` ids
+
+
+def entry_id(position_id: int, server: str | None = None) -> str:
+    """Journal id. Position numbers are per broker server, so a second account's ids carry the server."""
+
+    srv = (server or "").strip().lower()
+    if not srv or srv.startswith(LEGACY_SERVER):
+        return f"{ID_PREFIX}{position_id}"
+    slug = "".join(ch if ch.isalnum() else "-" for ch in srv).strip("-")
+    return f"{ID_PREFIX}{slug}-{position_id}"
 
 
 def to_raw_entry(pos: Position, *, offset_hours: int, offset_source: str, basis: float, basis_bars: int, account: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -342,8 +352,14 @@ def read_terminal(days: int, *, lab_closes: Mapping[str, Mapping[int, float]] | 
                 mt5.symbol_select(sym, True)
                 info = mt5.symbol_info(sym)
             contract_sizes[sym] = float(info.trade_contract_size) if info else 1.0
-            got = mt5.copy_rates_range(sym, mt5.TIMEFRAME_M5, start - timedelta(days=1), now + timedelta(days=1))
-            rates[sym] = {int(r["time"]): float(r["close"]) for r in (got if got is not None else [])}
+            # the terminal refuses ranges longer than its "max bars in chart" (100k M5 bars ~ 1 year), so ask a month at a time
+            rates[sym] = {}
+            chunk_from = start - timedelta(days=1)
+            while chunk_from < now + timedelta(days=1):
+                chunk_to = min(chunk_from + timedelta(days=30), now + timedelta(days=1))
+                got = mt5.copy_rates_range(sym, mt5.TIMEFRAME_M5, chunk_from, chunk_to)
+                rates[sym].update({int(r["time"]): float(r["close"]) for r in (got if got is not None else [])})
+                chunk_from = chunk_to
             tick = mt5.symbol_info_tick(sym)
             if tick is not None and live_offset is None and abs(tick.time - time.time()) < 6 * 3600:
                 live_offset = round((tick.time - time.time()) / 3600)
@@ -388,22 +404,51 @@ def plan_import(terminal: Mapping[str, Any], lab_closes: Mapping[str, Mapping[in
             problems.append({"position_id": pos.position_id, "symbol": pos.broker_symbol, "why": "그 시각 앞뒤로 선물 봉이 없어 가격 차이를 잴 수 없습니다"})
             continue
         raw, broker = to_raw_entry(pos, offset_hours=hours, offset_source=source, basis=basis, basis_bars=used, account=terminal["account"])
-        planned.append({"id": entry_id(pos.position_id), "raw": raw, "broker": broker})
+        planned.append({"id": entry_id(pos.position_id, terminal["account"].get("server")), "raw": raw, "broker": broker})
     return {"planned": planned, "problems": problems, "skipped": dict(skipped), "offsets": {s: {str(k): v for k, v in o.items()} for s, o in offsets_by_symbol.items()}}
 
 
 def save_planned(repo: Any, planned: Sequence[Mapping[str, Any]], *, now: datetime | None = None) -> dict[str, int]:
     """Upsert planned entries. The lab snapshot is taken once and kept while the entry time is unchanged."""
 
-    from .journal import JournalError, capture_lab, clean_entry, parse_ts
+    from .journal import JournalError, clean_entry, lab_snapshot, load_bars, parse_ts
 
     now = now or datetime.now(timezone.utc)
     counts = Counter()
+    if not planned:
+        return {}
+    # everything read once: a second account brings thousands of positions, and one round trip
+    # per entry (get + bars + ledger + analogs) took the import past the sync's time limit
+    oldest = min(parse_ts(item["raw"]["entry_ts"]) for item in planned)
+    stored = {e["id"]: e for e in repo.goldlab_journal_list(since=oldest - timedelta(days=1), limit=1_000_000)}
+    context: dict[str, tuple[list, list[float], list, Any]] = {}
+
+    def lab_for(entry: Mapping[str, Any]) -> dict[str, Any]:
+        sym = entry["symbol"]
+        if sym not in context:
+            from .analogs import load_stored_analogs
+            from .ledger import open_ledger
+
+            bars = sorted(load_bars(repo, sym, oldest - timedelta(days=6)), key=lambda b: b.timestamp)
+            try:
+                signals = open_ledger(sym, "5m", repo=repo).all()
+            except Exception:  # noqa: BLE001
+                signals = []
+            try:
+                analogs = load_stored_analogs(repo, sym, "5m")
+            except Exception:  # noqa: BLE001
+                analogs = None
+            context[sym] = (bars, [b.timestamp.timestamp() for b in bars], signals, analogs)
+        bars, stamps, signals, analogs = context[sym]
+        at = parse_ts(entry["entry_ts"]).timestamp()
+        lo, hi = bisect.bisect_left(stamps, at - 5 * 86400), bisect.bisect_right(stamps, at + 300)
+        return lab_snapshot(entry, bars[lo:hi], signals, analogs, now=now)
+
     for item in planned:
-        existing = repo.goldlab_journal_get(item["id"])
+        existing = stored.get(item["id"])
         base = dict(existing or {"id": item["id"]})
         try:
-            entry = clean_entry(item["raw"], now=now, existing=base)
+            entry = clean_entry(item["raw"], now=now, existing=base, account_record=True)
         except JournalError as exc:
             counts["rejected"] += 1
             item["broker"].setdefault("notes", []).append(f"저장 거부: {exc}")
@@ -413,7 +458,7 @@ def save_planned(repo: Any, planned: Sequence[Mapping[str, Any]], *, now: dateti
         if same_time:
             entry["lab"] = existing["lab"]
         else:
-            entry["lab"] = capture_lab(repo, entry, now=now)
+            entry["lab"] = lab_for(entry)
         if existing is not None and all(existing.get(k) == entry.get(k) for k in ("exit_ts", "exit_price", "stop", "target", "entry_price")) and existing.get("broker") == entry["broker"]:
             counts["unchanged"] += 1
             continue

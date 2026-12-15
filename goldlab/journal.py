@@ -111,7 +111,7 @@ def clean_tags(raw: Any) -> list[str]:
     return out[:MAX_TAGS]
 
 
-def clean_entry(raw: Mapping[str, Any], *, now: datetime | None = None, existing: Mapping[str, Any] | None = None) -> dict[str, Any]:
+def clean_entry(raw: Mapping[str, Any], *, now: datetime | None = None, existing: Mapping[str, Any] | None = None, account_record: bool = False) -> dict[str, Any]:
     """The stored shape of an entry, or a ``JournalError``. ``existing`` is the entry being edited.
 
     The stored snapshot of what the lab said (``lab``) is never taken from the
@@ -134,7 +134,8 @@ def clean_entry(raw: Mapping[str, Any], *, now: datetime | None = None, existing
     entry_ts = parse_ts(merged.get("entry_ts") or now)
     if (entry_ts - now).total_seconds() > FUTURE_SLACK_SECONDS:
         raise JournalError("진입 시각이 미래입니다")
-    if now - entry_ts > timedelta(days=MAX_AGE_DAYS):
+    # the age limit guards hand-typed entries; an account's own history (MT5 import) may go further back
+    if now - entry_ts > timedelta(days=MAX_AGE_DAYS) and not (account_record or base.get("broker")):
         raise JournalError("진입 시각이 너무 오래됐습니다")
     entry_price = _number(merged.get("entry_price"), "기록 가격", required=True)
 

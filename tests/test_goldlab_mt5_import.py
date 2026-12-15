@@ -1,6 +1,7 @@
 """MT5 trades into the journal: deals to positions, server clock, spot-to-futures shift, account money. No terminal."""
 
 import math
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 
 import goldlab.journal as J
@@ -120,3 +121,55 @@ def test_an_edit_keeps_the_account_block_and_the_review_text_names_the_lots():
     lines = dict(J.evidence_lines([{**edited, "grade": g}]))
     text = lines["journal_mt5-77"]
     assert "0.01랏" in text and "계좌 기록 기준" in text and "진입" not in text and "청산" not in text
+
+
+def test_a_second_account_gets_its_own_ids_and_the_first_keeps_the_plain_ones():
+    assert M.entry_id(123, "InfinoxCapital-Live") == "mt5-123"
+    assert M.entry_id(123, None) == "mt5-123"
+    assert M.entry_id(123, "XMGlobal-MT5 4") == "mt5-xmglobal-mt5-4-123"
+
+
+class _Repo:
+    """Stored journal + stored bars; counts the reads so the save stays one pass."""
+
+    def __init__(self, bars):
+        self.rows, self.bars, self.reads = {}, bars, Counter()
+
+    def goldlab_journal_list(self, symbol=None, *, since=None, until=None, limit=200):
+        self.reads["list"] += 1
+        return [dict(v) for v in self.rows.values()]
+
+    def goldlab_journal_get(self, entry_id):
+        raise AssertionError("the save reads the journal once, not per entry")
+
+    def goldlab_journal_save(self, entry):
+        self.rows[entry["id"]] = dict(entry)
+
+    def goldlab_load_bars(self, symbol, interval, since=None):
+        self.reads["bars"] += 1
+        return [{"ts": b.timestamp, "open": b.open, "high": b.high, "low": b.low, "close": b.close, "volume": b.volume, "source": "test"} for b in self.bars if b.timestamp >= since]
+
+
+def test_saving_many_positions_reads_once_and_a_rerun_changes_nothing():
+    bars = _bars(NOW - timedelta(days=3), 900, 3722.0)
+    repo = _Repo(bars)
+    planned = []
+    for k in range(5):
+        raw, broker = M.to_raw_entry(_position(), offset_hours=2, offset_source="measured", basis=20.0, basis_bars=12, account=ACCOUNT)
+        planned.append({"id": M.entry_id(1000 + k, ACCOUNT["server"]), "raw": raw, "broker": broker})
+    first = M.save_planned(repo, planned, now=NOW)
+    assert first == {"created": 5} and repo.reads["list"] == 1 and repo.reads["bars"] == 1
+    assert all(e["lab"]["bar_before"] for e in repo.rows.values())
+    again = M.save_planned(repo, planned, now=NOW)
+    assert again == {"unchanged": 5}
+
+
+def test_an_account_record_older_than_the_hand_entry_limit_is_kept():
+    raw, _broker = M.to_raw_entry(_position(), offset_hours=2, offset_source="measured", basis=20.0, basis_bars=12, account=ACCOUNT)
+    later = NOW + timedelta(days=J.MAX_AGE_DAYS + 30)
+    try:
+        J.clean_entry(raw, now=later, existing={"id": "x"})
+        raise AssertionError("a hand entry this old must be refused")
+    except J.JournalError:
+        pass
+    assert J.clean_entry(raw, now=later, existing={"id": "x"}, account_record=True)["entry_ts"] == raw["entry_ts"]
