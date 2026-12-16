@@ -215,6 +215,7 @@ const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': 
 const symCfg = () => DATA.symbols.find((s) => s.key === ST.symbol) || DATA.symbols[0];
 const prec = () => (symCfg() && symCfg().precision != null ? symCfg().precision : 1);
 const fmt = (v) => (v == null ? '-' : Number(v).toLocaleString('en-US', { minimumFractionDigits: prec(), maximumFractionDigits: prec() }));
+const fmtL = (v) => (v == null ? '-' : fmt(Number(v) + dispShift()));   // a price level, shown in MT5 prices when that view is on
 const pct = (v) => (v == null ? '-' : (v * 100).toFixed(1) + '%');
 const pctp = (v) => (v == null ? '-' : (v > 0 ? '+' : '') + (v * 100).toFixed(1) + '%p');
 const isDaily = () => ['1d', '1wk', '1mo'].includes(ST.interval);
@@ -306,6 +307,7 @@ function buildChart() {
     rightPriceScale: { borderVisible: false },
     timeScale: { borderVisible: false, timeVisible: true, secondsVisible: false, rightOffset: 6 },
     crosshair: { mode: LC.CrosshairMode.Normal },
+    localization: { priceFormatter: (p) => fmt(p + dispShift()) },
   });
   candle = chart.addSeries(LC.CandlestickSeries, { upColor: css('--up'), downColor: css('--down'), borderVisible: false, wickUpColor: css('--up'), wickDownColor: css('--down'), lastValueVisible: true, priceLineVisible: true });
   volume = chart.addSeries(LC.HistogramSeries, { priceFormat: { type: 'volume' }, priceScaleId: 'vol', lastValueVisible: false, priceLineVisible: false });
@@ -425,13 +427,13 @@ function onCrosshair(param) {
   const bar = index == null ? null : f.bars[index];
   if (!bar) { tip.style.display = 'none'; return; }
   const rising = bar[4] >= bar[1];
-  let body = '<b>' + esc(bar[0]) + ' KST</b><br>시 ' + fmt(bar[1]) + ' · 고 ' + fmt(bar[2]) + ' · 저 ' + fmt(bar[3]) + ' · 종 <b class="' + (rising ? 'up' : 'down') + '">' + fmt(bar[4]) + '</b>';
+  let body = '<b>' + esc(bar[0]) + ' KST</b><br>시 ' + fmtL(bar[1]) + ' · 고 ' + fmtL(bar[2]) + ' · 저 ' + fmtL(bar[3]) + ' · 종 <b class="' + (rising ? 'up' : 'down') + '">' + fmtL(bar[4]) + '</b>';
   if (bar[6]) body += '<br><span class="m">거래량 ' + Math.round(bar[6]).toLocaleString('en-US') + '</span>';
   const parts = [];
-  for (const [period, values] of Object.entries(f.ma || {})) if (values[index] != null && ST.show['ma' + period]) parts.push('MA' + period + ' ' + fmt(values[index]));
+  for (const [period, values] of Object.entries(f.ma || {})) if (values[index] != null && ST.show['ma' + period]) parts.push('MA' + period + ' ' + fmtL(values[index]));
   if (parts.length) body += '<br><span class="m">' + parts.join(' · ') + '</span>';
   const wins = (f.sessions || []).filter((w) => w.start_index <= index && index <= w.end_index);
-  if (wins.length) body += '<br><span class="m">세션 ' + wins.map((w) => esc(w.label) + ' (고 ' + fmt(w.high) + ' / 저 ' + fmt(w.low) + ')').join(', ') + '</span>';
+  if (wins.length) body += '<br><span class="m">세션 ' + wins.map((w) => esc(w.label) + ' (고 ' + fmtL(w.high) + ' / 저 ' + fmtL(w.low) + ')').join(', ') + '</span>';
   for (const ev of (f.events || []).filter((e) => e.index === index)) body += '<br><span style="color:var(--gold-fg)">' + '★'.repeat(ev.stars) + ' ' + esc(ev.name) + '</span>';
   for (const hit of (f.hits || []).filter((h) => h.index === index)) {
     body += '<br>' + (hit.direction === 'bullish' ? '▲' : '▼') + ' <b>' + esc(hit.label) + '</b>';
@@ -457,7 +459,7 @@ function confChip(row) {
 function renderHeader() {
   const f = ST.frame; if (!f || !f.bars.length) return;
   const last = f.bars[f.bars.length - 1];
-  $('px').textContent = fmt(last[4]);
+  $('px').textContent = fmtL(last[4]); $('code').textContent = dispShift() ? 'MT5' : ST.symbol;
   let ref = null;
   if (isDaily()) ref = f.bars.length > 1 ? f.bars[f.bars.length - 2][4] : null;
   else { for (let i = f.bars.length - 1; i >= 0; i--) if (f.bars[i][5] <= last[5] - 86400) { ref = f.bars[i][4]; break; } if (ref == null) ref = f.bars[0][1]; }
@@ -468,7 +470,7 @@ function renderHeader() {
     chg.className = 'chip ' + (d >= 0 ? 'up' : 'down');
   }
   chg.title = isDaily() ? '직전 봉 종가 대비' : '24시간 전 종가 대비';
-  document.title = symCfg().label + ' ' + fmt(last[4]) + ' · Gold Lab';
+  document.title = symCfg().label + ' ' + fmtL(last[4]) + ' · Gold Lab';
 }
 
 function renderKpis() {
@@ -478,7 +480,7 @@ function renderKpis() {
   const hi = Math.max(...rows.map((b) => b[2])), lo = Math.min(...rows.map((b) => b[3]));
   $('k1').textContent = isDaily() ? '최근 20봉 고가' : '24시간 고가';
   $('k2').textContent = isDaily() ? '최근 20봉 저가' : '24시간 저가';
-  $('hi').textContent = fmt(hi); $('lo').textContent = fmt(lo); $('rg').textContent = fmt(hi - lo);
+  $('hi').textContent = fmtL(hi); $('lo').textContent = fmtL(lo); $('rg').textContent = fmt(hi - lo);
   const s = f.study_summary;
   $('studyline').textContent = !s ? '패턴 통계: 아직 측정 안 함'
     : '패턴 통계: 검정 통과 ' + s.survivors + ' / ' + s.tested + '칸 · ' + (s.method === 'walk_forward_v1' ? '순차 검증 · 수축 · FDR' : '구형 측정 (수축 없음)')
@@ -501,7 +503,7 @@ function renderForming() {
     const rec = s.samples ? '완성 시 승률 ' + pct(s.win_rate) + ' · 기준 대비 ' + pctp(s.edge_win_rate) + ' · 표본 ' + s.samples : '완성 시 기록 측정 없음';
     return '<div class="row"><span><b class="' + (s.direction === 'bullish' ? 'up' : 'down') + '">' + (s.direction === 'bullish' ? '▲ ' : '▼ ') + esc(s.label) + '</b> ' + confChip(s)
       + '<br><span class="muted">' + esc(s.stage) + ' · ' + esc(rec) + '</span></span>'
-      + '<span class="num" style="text-align:right;flex:none;white-space:nowrap">' + esc(s.trigger_label) + '<br><b>' + fmt(s.trigger) + '</b><br><span class="muted ' + (s.distance >= 0 ? 'up' : 'down') + '">' + (s.distance >= 0 ? '+' : '') + (s.distance * 100).toFixed(2) + '%</span></span></div>';
+      + '<span class="num" style="text-align:right;flex:none;white-space:nowrap">' + esc(s.trigger_label) + '<br><b>' + fmtL(s.trigger) + '</b><br><span class="muted ' + (s.distance >= 0 ? 'up' : 'down') + '">' + (s.distance >= 0 ? '+' : '') + (s.distance * 100).toFixed(2) + '%</span></span></div>';
   }).join('') : '<div class="muted">지금 형성 중인 구조 패턴이 없습니다. 완성된 패턴은 최근 신호 표를 보세요.</div>';
 }
 
@@ -528,7 +530,7 @@ function renderLower() {
   if (ST.lowerTab === 'sessions') {
     $('lowhead').innerHTML = '<tr><th>세션</th><th>현지 날짜</th><th>고</th><th>저</th><th>폭</th><th>변화</th></tr>';
     $('low').innerHTML = f.session_rows.length ? f.session_rows.map((r) => '<tr><td style="color:' + esc(r.colour) + ';font-weight:600">' + esc(r.label) + '</td><td class="muted">' + esc(r.day) + '</td>'
-      + '<td class="num">' + fmt(r.high) + '</td><td class="num">' + fmt(r.low) + '</td><td class="num">' + fmt(r.range) + '</td>'
+      + '<td class="num">' + fmtL(r.high) + '</td><td class="num">' + fmtL(r.low) + '</td><td class="num">' + fmt(r.range) + '</td>'
       + '<td class="num ' + (r.change >= 0 ? 'up' : 'down') + '">' + (r.change >= 0 ? '+' : '') + fmt(r.change) + '</td></tr>').join('')
       : '<tr><td colspan="6" class="empty">세션 구간이 없습니다.</td></tr>';
   } else {
@@ -1195,8 +1197,9 @@ function liveText() {
     chip.classList.add('on');
     const raw = LIVE.m1.length ? LIVE.m1[LIVE.m1.length - 1][4] : null;
     const sign = (LIVE.basis >= 0 ? '+' : '') + fmt(LIVE.basis);
-    chip.textContent = '실시간 · ' + LIVE.label + (raw != null ? ' ' + fmt(raw) : '') + ' · 차트는 선물(' + sign + ')';
-    chip.title = '차트는 COMEX 금 선물 가격이라 ' + LIVE.label + '보다 ' + sign + ' 높게 그려집니다(최근 ' + LIVE.basisN + '분의 가격 차이 중앙값). 계획 점검에는 MT5 가격을 그대로 적으세요.';
+    chip.textContent = dispShift() ? '실시간 · ' + LIVE.label + ' 가격으로 표시' : '실시간 · ' + LIVE.label + (raw != null ? ' ' + fmt(raw) : '') + ' · 차트는 선물(' + sign + ')';
+    chip.title = (dispShift() ? '봉 모양은 COMEX 금 선물이고, 가격 숫자만 ' + LIVE.label + ' 기준으로 ' + sign + ' 내려 표시합니다' : '차트는 COMEX 금 선물 가격이라 ' + LIVE.label + '보다 ' + sign + ' 높게 그려집니다')
+      + '(최근 ' + LIVE.basisN + '분의 가격 차이 중앙값). 계획 점검에는 MT5 가격을 그대로 적으세요.';
     if (op && raw != null && LIVE.src === 'mt5') op.placeholder = '지금 ' + fmt(raw);
     return;
   }
@@ -1307,10 +1310,25 @@ async function refreshQuote() {
 // both feeds have (the free futures feed is about ten minutes late), so one candle
 // never mixes two price levels. No gap measured, no live price: the chart stays on
 // the delayed feed and says so.
-const LIVE = { src: null, label: '', m1: [], basis: null, basisN: 0, basisAt: 0, basisKey: '', at: 0, busy: false, binanceOff: 0 };
+const LIVE = { src: null, label: '', m1: [], basis: null, basisN: 0, basisAt: 0, basisKey: '', at: 0, busy: false, binanceOff: 0, mt5Basis: null, mt5At: 0, mt5Key: '' };
+// MT5 view: the numbers on screen are the broker's (the trader's) prices. The candles stay the
+// futures (the pattern record is measured on them); only the labels come down by the measured gap.
+const VIEW = { mt5: (() => { try { return localStorage.getItem('goldlab.view') !== 'futures'; } catch (e) { return true; } })(), shown: 0 };
 const LIVE_EVERY = 3000, LIVE_STALE = 20000, BASIS_EVERY = 60000;
 const median = (xs) => { const v = xs.slice().sort((a, b) => a - b), n = v.length; return n ? (n % 2 ? v[(n - 1) / 2] : (v[n / 2 - 1] + v[n / 2]) / 2) : null; };
 const liveOn = () => !!LIVE.src && Date.now() - LIVE.at < LIVE_STALE;
+function dispShift() {
+  return VIEW.mt5 && LIVE.mt5Basis != null && LIVE.mt5Key === ST.symbol && Date.now() - LIVE.mt5At < 600000 ? -LIVE.mt5Basis : 0;
+}
+function syncView() {
+  const b = $('viewbtn'), has = LIVE.mt5Basis != null && LIVE.mt5Key === ST.symbol && Date.now() - LIVE.mt5At < 600000;
+  if (b) { b.hidden = !has; b.textContent = VIEW.mt5 ? 'MT5 가격 ▾' : '선물 가격 ▾'; b.classList.toggle('on', VIEW.mt5); }
+  const shift = dispShift();
+  if (shift === VIEW.shown) return;
+  VIEW.shown = shift;
+  if (chart) chart.applyOptions({ localization: { priceFormatter: (p) => fmt(p + dispShift()) } });
+  if (ST.frame) renderAll();
+}
 
 async function liveMt5(symbol) {
   if (!jToken()) return null;
@@ -1390,9 +1408,10 @@ async function liveTick() {
     if (symbol !== ST.symbol) return;
     if (basis == null) { LIVE.src = null; return; }
     Object.assign(LIVE, { src: got.src, label: got.label, m1: got.m1, at: Date.now() });
+    if (got.src === 'mt5') Object.assign(LIVE, { mt5Basis: basis, mt5At: Date.now(), mt5Key: symbol });
     mergeLive();
   } catch (e) { console.warn('goldlab live failed', e); }
-  finally { LIVE.busy = false; liveText(); }
+  finally { LIVE.busy = false; syncView(); liveText(); }
 }
 
 let timer = null, quoteTimer = null;
@@ -1431,6 +1450,7 @@ function boot() {
   document.addEventListener('visibilitychange', () => { if (!document.hidden && DATA.data_url) refreshFrame().catch(failed); });
   if (DATA.data_url && $('jcard')) initJournal();
   if (DATA.data_url && $('ocard')) initOpinion();
+  const vb = $('viewbtn'); if (vb) vb.addEventListener('click', () => { VIEW.mt5 = !VIEW.mt5; try { localStorage.setItem('goldlab.view', VIEW.mt5 ? 'mt5' : 'futures'); } catch (e) {} syncView(); liveText(); });
   load();
 }
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
@@ -1554,6 +1574,7 @@ def render_page(
   {symbol_buttons}
   <span class="seg" role="group" aria-label="봉 간격">{interval_buttons}</span>
   <span class="chip live" id="live">불러오는 중</span>
+  <button type="button" class="chip viewbtn" id="viewbtn" hidden title="차트 가격을 MT5(브로커) 가격과 선물 가격 사이에서 바꿉니다"></button>
   <button type="button" class="pchip" id="pchip" hidden></button>
   <div class="price"><span class="code" id="code">{html.escape(symbol)}</span><span class="v" id="px">-</span><span class="chip" id="chg"></span></div>
 </div>

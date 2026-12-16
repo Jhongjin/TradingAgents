@@ -1,0 +1,87 @@
+import re
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from goldlab.mt5_panel import Bridge, chart_lines, opinion_lines, parse_request, read_kv
+
+ROOT = Path(__file__).resolve().parents[1]
+NOW = datetime(2026, 12, 16, 6, 0, tzinfo=timezone.utc)
+
+
+def test_the_panel_has_no_order_code():
+    src = (ROOT / "mt5" / "GoldLabPanel.mq5").read_text(encoding="utf-8")
+    code = "\n".join(line.split("//")[0] for line in src.splitlines())       # comments may name what it never does
+    banned = r"\b(OrderSend|OrderSendAsync|OrderCheck|OrderModify|OrderClose|OrderDelete|PositionClose|PositionModify|PositionOpen|CTrade|CPositionInfo)\b|#include\s*<Trade"
+    assert not re.search(banned, code)
+
+
+def test_request_becomes_the_web_body():
+    req, why = parse_request({"broker": "XAUUSD.e", "period": "M5", "side": "short", "price": "3693.70", "stop": "3695.00", "lots": "0.01", "note": "박스\t이탈"})
+    assert why == "" and req == {"symbol": "GC=F", "interval": "5m",
+                                 "plan": {"side": "short", "price": 3693.7, "stop": 3695.0, "lots": 0.01, "note": "박스 이탈"}}
+    blank, _ = parse_request({"broker": "XAUUSD.e", "side": "long", "price": "", "stop": "", "lots": ""})
+    assert blank["plan"]["price"] is None and blank["plan"]["stop"] is None and blank["plan"]["lots"] == 0.01 and blank["interval"] == "15m"
+    assert parse_request({"broker": "EURUSD", "side": "long"})[0] is None
+    assert parse_request({"broker": "XAUUSD.e", "side": "buy"})[0] is None
+
+
+def test_chart_levels_come_down_to_broker_prices():
+    bars = [["b", 3700, 3712, 3698, 3705, 1797400000 + 900 * i, 0] for i in range(5)]
+    frame = {"bars": bars, "forming": [{"label": "박스 하단 이탈", "trigger_label": "하단", "direction": "bearish", "trigger": 3704.4, "distance": -0.001, "samples": 0}],
+             "hits": [{"index": 4, "direction": "bullish", "label": "인사이드 바"}]}
+    lines = chart_lines(frame, 20.3)
+    assert lines[0][:3] == ["level", 3684.1, "bearish"]
+    assert lines[1][0] == "hit" and lines[1][2] == 3677.7                     # under the bar's low, in broker prices
+    assert lines[1][1] - bars[4][5] in (7200, 10800)                          # the broker's clock is EET
+
+
+def test_opinion_lines_are_the_glance_view():
+    row = {"symbol": "GC=F", "status": "done", "created_at": NOW - timedelta(minutes=5), "cost_usd": 0.19,
+           "request_json": {"plan": {"side": "short", "price": 3693.7, "stop": 3695.0, "lots": 0.01}},
+           "result_json": {"price": 3691.39, "levels": {"now": "grey", "after": "amber"},
+                           "sections": {"headline": [{"text": "증거가 계획과 어긋나요."}], "checks": [{"text": f"점 {i}"} for i in range(5)],
+                                        "my_pattern_warning": [{"text": "랏이 2배가 돼요."}], "invalidation": [{"text": "3,695.0에 닿으면"}]}}}
+    lines = opinion_lines(row, NOW)
+    assert [l[0] for l in lines] == ["op", "oh", "oc", "oc", "oc", "ow", "oi", "olv"]
+    assert lines[-1] == ["olv", "grey", "amber"]
+    assert opinion_lines({**row, "created_at": NOW - timedelta(hours=4)}, NOW) == []
+    running = opinion_lines({**row, "status": "running", "result_json": {"stage": "critic"}}, NOW)
+    assert running[0][:3] == ["op", "running", "반론 2/4"]
+
+
+class FakeRepo:
+    def __init__(self):
+        self.created = []
+
+    def goldlab_opinion_spent(self, since):
+        return 0.5
+
+    def goldlab_opinion_list(self, limit=10, status=None, since=None):
+        return []
+
+    def goldlab_opinion_create(self, opinion_id, symbol, request):
+        self.created.append((symbol, request))
+        return {"opinion_id": opinion_id}
+
+    def goldlab_account_get(self, key):
+        return {"read_at": NOW.isoformat()}
+
+
+def test_bridge_queues_a_panel_request_and_removes_the_file(tmp_path):
+    (tmp_path / "req_XAUUSD.e_1.txt").write_text("broker\tXAUUSD.e\r\nperiod\tM1\r\nside\tlong\r\nprice\t3690.5\r\nstop\t3686\r\nlots\t0.02\r\nnote\t\r\n", encoding="utf-8")
+    repo = FakeRepo()
+    bridge = Bridge(repo, tmp_path)
+    assert bridge.take_requests() == 1
+    assert repo.created == [("GC=F", {"symbol": "GC=F", "interval": "1m", "plan": {"side": "long", "price": 3690.5, "stop": 3686.0, "lots": 0.02, "note": None}})]
+    assert not list(tmp_path.glob("req_*"))
+    assert bridge.messages["XAUUSD.e"][1] == "보냈습니다"
+
+
+def test_panel_file_is_written_for_an_open_chart(tmp_path):
+    (tmp_path / "chart_XAUUSD.e.txt").write_text("broker\tXAUUSD.e\r\nperiod\tM15\r\n", encoding="utf-8")
+    bridge = Bridge(FakeRepo(), tmp_path)
+    bridge._slow = lambda broker, interval, now: [["basis", 20.3, 30], ["light", "grey", "내 패턴 회색 · 해당 규칙 없음"]]
+    assert bridge.write_panels(NOW) == 1
+    out = read_kv(tmp_path / "panel_XAUUSD.e.txt")
+    assert out["interval"] == "15m" and out["light"].startswith("grey") and out["budget"] == "0.5\t5.0"
+    assert (tmp_path / "panel_XAUUSD.e.txt").read_bytes().count(b"\r\n") >= 5

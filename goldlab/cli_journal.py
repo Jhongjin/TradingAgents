@@ -156,6 +156,9 @@ def opinion_worker_command(
     if once:
         console.print(f"처리 {work_once(repo)}건")
         return
+    from .mt5_panel import start as start_panel_bridge
+
+    start_panel_bridge(lambda: open_repo(db))      # the MT5 panel's files, on its own connection
     serve(repo, heartbeat=heartbeat or None)
 
 
