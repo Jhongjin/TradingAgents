@@ -75,6 +75,7 @@ void OnTimer()
    static int n = 0;
    if(++n % 30 == 0)
       WriteChartInfo();          // keep-alive: the bridge drops charts silent for five minutes
+   LineTags();                   // a new bar: the tags follow the newest candle
    ReadPanel();
   }
 
@@ -252,9 +253,9 @@ void BuildPanel()
    y += S(30);
    Button(PFX + "long",  x,          y, S(52), S(26), "롱", g_side == "long"  ? C_LONG  : C'205,205,212', g_side == "long"  ? clrWhite : C'60,60,60');
    Button(PFX + "short", x + S(56),  y, S(52), S(26), "숏", g_side == "short" ? C_SHORT : C'205,205,212', g_side == "short" ? clrWhite : C'60,60,60');
-   Button(PFX + "lines", x + S(116), y, S(76), S(26), "선 놓기", C'90,90,105');
-   Label(PFX + "lotl", x + S(202), y + S(4), "랏", C_SUB);
-   Edit(PFX + "lots", x + S(222), y + S(2), S(60), S(22), DoubleToString(DefaultLot, 2));
+   Button(PFX + "lines", x + S(116), y, S(116), S(26), "진입·손절선 놓기", C'90,90,105');
+   Label(PFX + "lotl", x + S(242), y + S(4), "랏", C_SUB);
+   Edit(PFX + "lots", x + S(260), y + S(2), g_w - S(280), S(22), DoubleToString(DefaultLot, 2));
    y += S(34);
    Label(PFX + "notel", x, y + S(3), "이유", C_SUB);
    Edit(PFX + "note", x + S(34), y, g_w - S(54), S(24), "");
@@ -285,6 +286,7 @@ double LinePrice(const string name)
 
 void UpdatePlanText()
   {
+   LineTags();
    double e = LinePrice(PFX + "entry"), s = LinePrice(PFX + "stop");
    int x = g_x + S(10), maxw = g_w - S(20);
    int lh = TextH(8, FONT) + S(3);
@@ -293,7 +295,7 @@ void UpdatePlanText()
    if(e <= 0 && s <= 0)
      {
       t1 = "선 없이 보내면 지금 가격 · 손절 미정으로 갑니다";
-      t2 = "선 놓기 → 진입·손절 선을 끌어서 가격을 맞추세요";
+      t2 = "진입·손절선 놓기 → 두 선을 끌어서 가격을 맞추세요";
      }
    else
      {
@@ -308,6 +310,33 @@ void UpdatePlanText()
      }
    Label(PFX + "plan",  x, g_planY,      Fit(t1, maxw, 9, FONT_B), C_INK, 9, FONT_B);
    Label(PFX + "plan2", x, g_planY + lh + S(2), Fit(t2, maxw, 8, FONT), c2, 8);
+  }
+
+// "진입 3661.71" / "손절 3658.67" written on the plan lines, moved with them
+void LineTag(const string line, const string word, color clr)
+  {
+   string tag = line + "_tag";
+   double p = LinePrice(line);
+   if(p <= 0) { ObjectDelete(0, tag); return; }
+   datetime t = iTime(_Symbol, _Period, 0);
+   if(ObjectFind(0, tag) < 0)
+     {
+      ObjectCreate(0, tag, OBJ_TEXT, 0, t, p);
+      ObjectSetString(0, tag, OBJPROP_FONT, FONT_B);
+      ObjectSetInteger(0, tag, OBJPROP_FONTSIZE, 9);
+      ObjectSetInteger(0, tag, OBJPROP_ANCHOR, ANCHOR_LEFT_UPPER);   // under the line: the pattern labels sit above theirs
+      ObjectSetInteger(0, tag, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, tag, OBJPROP_HIDDEN, true);
+     }
+   ObjectMove(0, tag, 0, t, p);
+   ObjectSetString(0, tag, OBJPROP_TEXT, "  " + word + " " + Px(p));
+   ObjectSetInteger(0, tag, OBJPROP_COLOR, clr);
+  }
+
+void LineTags()
+  {
+   LineTag(PFX + "entry", "진입", g_side == "long" ? C_LONG : C_SHORT);
+   LineTag(PFX + "stop",  "손절", C'170,170,180');
   }
 
 void PlaceLines()
