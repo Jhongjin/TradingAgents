@@ -118,8 +118,11 @@ def run(repo: Any, *, every: float = 3.0, heartbeat: str | None = None, rechoose
             if not chosen or started - chosen_at > rechoose:
                 chosen, chosen_at = choose(mt5), started
             payload = read_live(mt5, chosen)
-            if payload["symbols"]:
-                repo.goldlab_account_save(LIVE_KEY, payload)
+            if not payload["symbols"]:
+                # a dropped terminal link answers with no ticks, not an error: reconnect, and keep the
+                # heartbeat stale so the supervisor restarts a reader that never recovers
+                raise RuntimeError("no ticks from the terminal")
+            repo.goldlab_account_save(LIVE_KEY, payload)
             if heartbeat:
                 with open(heartbeat, "w", encoding="ascii") as fh:
                     fh.write(payload["read_at"])

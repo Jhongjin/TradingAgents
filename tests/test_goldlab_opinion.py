@@ -18,7 +18,7 @@ def ctx(plan, *, after=None, review=None):
     bars = [[f"b{i}", 3700 + i, 3705 + i, 3695 + i, 3701 + i, 1797300000 + 900 * i, 0] for i in range(40)]
     return {
         "symbol": "GC=F", "symbol_name": "COMEX 금 선물", "interval": "15m", "now": NOW, "bars": bars, "price": 3740.5,
-        "live": {"basis": 21.0, "n": 30}, "forming": [{"label": "박스 상단 돌파", "direction": "bullish", "trigger": 3745.0, "distance": 0.001, "samples": 18,
+        "live": {"basis": 21.0, "n": 30, "fresh": True, "broker_symbol": "XAUUSD.e"}, "price_source": "mt5", "forming": [{"label": "박스 상단 돌파", "direction": "bullish", "trigger": 3745.0, "distance": 0.001, "samples": 18,
                                                      "win_rate": 0.61, "edge_win_rate": 0.09, "confidence": "기준 미달"}],
         "hits": [], "sessions": [{"label": "아시아", "high": 3744.0, "low": 3721.0}],
         "account": {"positions": 2, "adds_against": 1, "open_profit": -11.0, "level_name": "amber", "reasons": ["손실 중 추가 1회"], "buffer_days": 0.8},
@@ -43,8 +43,18 @@ def test_pack_carries_plan_stop_distance_rules_and_no_account_identity():
     assert "이 계획대로 들어가면: 손실 방향 추가 2회" in text and "신호등 주황" in text
     assert "'역행 물타기 2회 이상'" in text and "다른 계좌(XM) 기록" in text
     assert "마지막 강제청산: 12분 전" in text
-    assert "기준차 +21.0" in text
+    assert "MT5보다 +21.0 높다" in text
     assert "server" not in text.lower() and "equity" not in text.lower()
+
+
+def test_chart_levels_are_given_in_mt5_prices():
+    text = pack_text(build_pack(ctx({"side": "short", "price": 3693.7, "stop": 3695.0, "lots": 0.01})))
+    assert "확인 가격 3,724.0" in text                  # trigger 3745.0 on the futures chart, 21.0 above MT5
+    assert "고가 3,723.0 · 저가 3,700.0" in text         # the session high/low, moved the same way
+    assert "현재가에서 46.8 떨어져" in text              # 3740.5 now vs 3693.7 planned: a resting order, not a fill
+    futures = ctx({"side": "short", "price": 3693.7, "lots": 0.01})
+    futures.update(live=None, price_source="futures")
+    assert "선물과 직접 비교하면 안 된다" in pack_text(build_pack(futures))
 
 
 def test_wrong_side_stop_is_flagged():
@@ -68,7 +78,9 @@ def test_run_four_turns_with_fake_models():
     replies = {
         "analyst": [json.dumps({"summary": [{"text": "계획은 롱입니다.", "evidence": ["E1"]}], "for": [], "against": [{"text": "평균 폭은 42.7입니다.", "evidence": ["E4"]}],
                                 "invalidation": [], "my_pattern_warning": [{"text": "12분 전에 강제청산이 있었습니다.", "evidence": ["E99"]}]}),
-                    json.dumps({"summary": [{"text": "계획은 롱입니다.", "evidence": ["E1"]}], "for": [], "against": [{"text": "확인 전 패턴입니다.", "evidence": ["E5"]}],
+                    json.dumps({"headline": [{"text": "계획은 롱이에요.", "evidence": ["E1"]}, {"text": "둘째 줄", "evidence": ["E1"]}],
+                                "checks": [{"text": f"확인 {i}", "evidence": ["E5"]} for i in "abcde"], "for": [],
+                                "against": [{"text": "확인 전 패턴입니다.", "evidence": ["E5"]}],
                                 "invalidation": [], "my_pattern_warning": [], "dissent": [{"text": "표본이 작습니다.", "evidence": []}]})],
         "critic": [json.dumps({"issues": [{"severity": "high", "text": "강제청산 직후입니다", "evidence": ["E13"]}]})],
         "verifier": [json.dumps({"issues": [{"source": "draft", "type": "number", "text": "평균 폭 42.7", "detail": "팩과 다름"}], "overall": "숫자 하나 틀림"})],
@@ -83,6 +95,7 @@ def test_run_four_turns_with_fake_models():
     out = run(pack, people, Budget(5.0))
     assert out["ok"] and [t["turn"] for t in out["turns"]] == ["analyst_draft", "critic", "verifier", "analyst_final"]
     assert out["sections"]["against"][0]["text"] == "확인 전 패턴입니다."
+    assert len(out["sections"]["headline"]) == 1 and len(out["sections"]["checks"]) == 3     # the glance view is capped in code
     assert out["problems"][0]["type"] == "number"
     assert any(d.get("section") == "my_pattern_warning" for d in out["dropped"])     # E99 is not in the pack
 

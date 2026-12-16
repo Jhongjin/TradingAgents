@@ -198,6 +198,7 @@ tr.pon-amber td { background:var(--pat-amber-bg); } tr.pon-red td { background:v
 #ocard .eids { font-size:10px; color:var(--muted); margin-left:4px; white-space:nowrap; }
 #ocard .owarn { padding:8px 10px; border-radius:8px; background:var(--pat-red-bg); border:1px solid var(--pat-red); }
 #ocard .owarn h4 { color:var(--pat-red); } #ocard .owarn.amber { background:var(--pat-amber-bg); border-color:var(--pat-amber); } #ocard .owarn.amber h4 { color:var(--pat-amber); }
+#ocard .ohead { margin:10px 0 0; font-size:14px; font-weight:700; line-height:1.55; }
 #ocard .ofoot { margin-top:10px; font-size:11px; color:var(--muted); line-height:1.5; }
 .jrn .lock { display:flex; gap:8px; flex-wrap:wrap; align-items:center; justify-content:center; }
 """
@@ -1096,21 +1097,31 @@ function oPoll() {
   };
   O.timer = setInterval(tick, 4000); tick();
 }
-function oList(items) {
-  return '<ul>' + items.map((x) => '<li>' + esc(x.text) + (x.evidence && x.evidence.length ? '<span class="eids">' + esc(x.evidence.join(' ')) + '</span>' : '') + '</li>').join('') + '</ul>';
+function oList(items, plain) {
+  return '<ul>' + items.map((x) => '<li>' + esc(x.text) + (!plain && x.evidence && x.evidence.length ? '<span class="eids">' + esc(x.evidence.join(' ')) + '</span>' : '') + '</li>').join('') + '</ul>';
 }
 function renderOpinion(o) {
   const r = o.result || {}, sec = r.sections || {}, plan = (o.request_json || {}).plan || {};
   const side = plan.side === 'short' ? '숏' : '롱';
-  oStat(kstShort(o.created_at) + ' 요청 · ' + o.symbol + ' ' + side + ' ' + (plan.lots || 0.01) + '랏 · 현재가 ' + fmt(r.price) + (r.price_source === 'mt5' ? ' (MT5 실시간 환산)' : ' (지연 시세)'));
+  const src = { mt5: ' (MT5 실시간)', converted: ' (MT5 환산 · 선물 지연 시세)', futures: ' (선물 지연 시세 · MT5 못 읽음)', delayed: ' (지연 시세)' };
+  oStat(kstShort(o.created_at) + ' 요청 · ' + o.symbol + ' ' + side + ' ' + (plan.lots || 0.01) + '랏'
+    + (plan.price ? ' @ ' + fmt(plan.price) : '') + (plan.stop ? ' · 손절 ' + fmt(plan.stop) : '') + ' · 현재가 ' + fmt(r.price) + (src[r.price_source] || ''));
   let html = '';
+  const brief = !!(sec.headline || sec.checks);          // older answers have the long layout only
+  const head = brief ? (sec.headline || []) : (sec.summary || []).slice(0, 1);
+  if (head.length) html += '<p class="ohead">' + esc(head.map((x) => x.text).join(' ')) + '</p>';
+  const checks = brief ? (sec.checks || []) : (sec.summary || []).slice(1, 4);
+  if (checks.length) html += '<div class="osec"><h4>꼭 볼 점</h4>' + oList(checks, true) + '</div>';
   const lv = r.levels || {}, worst = [lv.now, lv.after].includes('red') || (lv.stopout_minutes != null && lv.stopout_minutes < 60) ? 'red' : [lv.now, lv.after].includes('amber') ? 'amber' : '';
   const lvKo = { grey: '회색', amber: '주황', red: '빨강' };
   if ((sec.my_pattern_warning || []).length || worst) {
     html += '<div class="osec' + (worst ? ' owarn ' + worst : '') + '"><h4>' + (worst ? '내 패턴 경고 · 지금 ' + (lvKo[lv.now] || '회색') + ' → 계획 뒤 ' + (lvKo[lv.after] || '회색') : '내 계좌·내 패턴') + '</h4>'
-      + oList(sec.my_pattern_warning || []) + '</div>';
+      + oList((sec.my_pattern_warning || []).slice(0, brief ? 2 : 99), true) + '</div>';
   }
-  for (const [k, label] of O_SEC) if ((sec[k] || []).length) html += '<div class="osec"><h4>' + label + '</h4>' + oList(sec[k]) + '</div>';
+  if ((sec.invalidation || []).length) html += '<div class="osec"><h4>틀렸다고 볼 조건</h4>' + oList(sec.invalidation, true) + '</div>';
+  const more = O_SEC.filter(([k]) => k !== 'invalidation' && (brief || k !== 'summary') && (sec[k] || []).length);
+  if (more.length) html += '<details class="pdetail"><summary>자세히: ' + more.map(([k, label]) => label + ' ' + sec[k].length).join(' · ') + '</summary>'
+    + more.map(([k, label]) => '<div class="osec"><h4>' + label + '</h4>' + oList(sec[k]) + '</div>').join('') + '</details>';
   const crit = r.critique || [], probs = r.problems || [], gone = r.removed || [];
   html += '<details class="pdetail"><summary>반론 ' + crit.length + '개 · 검증 지적 ' + probs.length + '개 · 숫자 검사로 지운 문장 ' + gone.length + '개</summary>'
     + (crit.length ? '<div class="osec"><h4>반론</h4>' + oList(crit) + '</div>' : '')
@@ -1179,12 +1190,17 @@ function liveText() {
   if (!DATA.data_url) { chip.textContent = '정지 화면 · ' + f.generated_label; return; }
   if (ST.lastError) { chip.classList.add('err'); chip.textContent = '갱신 실패 · ' + ST.lastError; return; }
   chip.title = '';
+  const op = $('oprice');
   if (liveOn() && LIVE.basis != null) {
     chip.classList.add('on');
-    chip.textContent = '실시간 · ' + LIVE.label + ' 기준';
-    chip.title = '선물 가격으로 환산: ' + (LIVE.basis >= 0 ? '+' : '') + fmt(LIVE.basis) + ' (최근 ' + LIVE.basisN + '분의 가격 차이 중앙값). 선물 시세 자체는 무료 제공처라 약 10분 늦게 들어옵니다.';
+    const raw = LIVE.m1.length ? LIVE.m1[LIVE.m1.length - 1][4] : null;
+    const sign = (LIVE.basis >= 0 ? '+' : '') + fmt(LIVE.basis);
+    chip.textContent = '실시간 · ' + LIVE.label + (raw != null ? ' ' + fmt(raw) : '') + ' · 차트는 선물(' + sign + ')';
+    chip.title = '차트는 COMEX 금 선물 가격이라 ' + LIVE.label + '보다 ' + sign + ' 높게 그려집니다(최근 ' + LIVE.basisN + '분의 가격 차이 중앙값). 계획 점검에는 MT5 가격을 그대로 적으세요.';
+    if (op && raw != null && LIVE.src === 'mt5') op.placeholder = '지금 ' + fmt(raw);
     return;
   }
+  if (op) op.placeholder = '지금 가격';
   const delay = f.delay_seconds, bucket = f.bucket_seconds || 60;
   if (delay != null && delay > Math.max(bucket * 4, 1800)) {
     const last = f.bars[f.bars.length - 1];
@@ -1574,7 +1590,7 @@ def render_page(
   </div>
   <div class="col">
     <div class="card" id="pcard" hidden style="order:2"><h3><span>내 패턴</span><small id="psub">MT5 계좌 기준</small></h3><div id="pbody"></div></div>
-    <div class="card jrn" id="ocard" hidden style="order:2"><h3><span>계획 점검 · AI 의견</span><small id="osub"></small></h3><form id="oform" class="oform" autocomplete="off"><span class="seg side"><button type="button" data-oside="long" class="on long">롱</button><button type="button" data-oside="short" class="short">숏</button></span><label>가격<input id="oprice" inputmode="decimal" placeholder="지금 가격"></label><label>손절<input id="ostop" inputmode="decimal" placeholder="미정"></label><label>랏<input id="olots" inputmode="decimal" value="0.01"></label><label class="wide">이유 (선택)<input id="onote" maxlength="300" placeholder="왜 들어가려는지"></label><button type="submit" class="act" id="ogo">의견 받기</button></form><div id="ostat" class="ostat muted">들어가기 전에 계획을 적고 누르면, 차트와 내 계좌 기록으로 세 모델이 점검합니다. 1~2분 걸립니다.</div><div id="obody"></div></div>
+    <div class="card jrn" id="ocard" hidden style="order:2"><h3><span>계획 점검 · AI 의견</span><small id="osub"></small></h3><form id="oform" class="oform" autocomplete="off"><span class="seg side"><button type="button" data-oside="long" class="on long">롱</button><button type="button" data-oside="short" class="short">숏</button></span><label>가격 (MT5)<input id="oprice" inputmode="decimal" placeholder="지금 가격"></label><label>손절 (MT5)<input id="ostop" inputmode="decimal" placeholder="미정"></label><label>랏<input id="olots" inputmode="decimal" value="0.01"></label><label class="wide">이유 (선택)<input id="onote" maxlength="300" placeholder="왜 들어가려는지"></label><button type="submit" class="act" id="ogo">의견 받기</button></form><div id="ostat" class="ostat muted">들어가기 전에 계획을 적고 누르면, 차트와 내 계좌 기록으로 세 모델이 점검합니다. 가격은 MT5 화면의 가격 그대로 적으세요. 2~6분 걸립니다.</div><div id="obody"></div></div>
     <div class="card" style="order:3"><h3><span>지금 판단</span><span id="cnt"></span></h3>
       <div class="verdict" id="verdict">-</div>
       <div class="bar"><b id="bu" style="background:var(--up);width:0"></b><span style="flex:1"></span><b id="bd" style="background:var(--down);width:0"></b></div>

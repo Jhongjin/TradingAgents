@@ -66,6 +66,9 @@ EXPIRE_MINUTES = 15            # a request nobody answered in this long is dropp
 WORKER_KEY = "live.opinion-worker"
 FOOTER = "계획 점검을 돕는 자료이며 거래 권유가 아닙니다"
 SECTIONS = ("summary", "for", "against", "invalidation", "my_pattern_warning")
+# the final answer is read at a glance: a headline, up to three checks, the rest folded away
+FINAL_SECTIONS = ("headline", "checks", "my_pattern_warning", "invalidation", "for", "against", "dissent")
+FINAL_CAPS = {"headline": 1, "checks": 3, "my_pattern_warning": 2, "invalidation": 2, "for": 3, "against": 3, "dissent": 1}
 LEVEL_KO = {"grey": "회색", "amber": "주황", "red": "빨강"}
 SIDE_KO = {"long": "롱", "short": "숏"}
 PATTERN_RULES: dict[str, Callable[[Mapping[str, Any]], bool]] = {
@@ -118,18 +121,25 @@ def build_pack(ctx: Mapping[str, Any]) -> dict[str, Any]:
     bars = ctx["bars"]                       # [label, o, h, l, c, epoch, vol]
     plan = ctx["plan"]
     price = ctx["price"]
-    p.add("when", f"{ctx['symbol_name']} · {ctx['interval']} 화면 · 기준 시각 {_kst(ctx['now'])} KST")
     live = ctx.get("live")
-    if live:
-        p.add("price", f"현재가 {fmt(price)} (MT5 실시간을 선물 가격으로 환산, 기준차 {live['basis']:+.{prec}f}, 최근 {live['n']}분의 차이 중앙값)")
+    source = ctx.get("price_source") or ("mt5" if live and live.get("fresh", True) else "converted" if live else "futures")
+    shift = ((live or {}).get("basis") or 0.0) if source in ("mt5", "converted") else 0.0
+    lvl = lambda v: fmt(None if v is None else float(v) - shift)  # noqa: E731  a chart (futures) level in MT5 prices
+    broker = (live or {}).get("broker_symbol") or "MT5"
+    p.add("when", f"{ctx['symbol_name']} · {ctx['interval']} 화면 · 기준 시각 {_kst(ctx['now'])} KST")
+    if source == "mt5":
+        p.add("price", f"현재가 {fmt(price)} (MT5 {broker} 실시간). 이 묶음의 모든 가격은 MT5 가격이다. 차트의 선물 가격은 MT5보다 {shift:+.{prec}f} 높다(최근 {live['n']}분의 차이 중앙값)")
+    elif source == "converted":
+        p.add("price", f"현재가 약 {fmt(price)} (MT5 가격으로 환산한 선물 시세, 약 {ctx.get('delay_minutes') or 0}분 지연). 이 묶음의 모든 가격은 MT5 가격이다. 선물은 MT5보다 {shift:+.{prec}f} 높다")
     else:
-        p.add("price", f"현재가 {fmt(price)} (무료 시세, 약 {ctx.get('delay_minutes') or 0}분 지연)")
+        p.add("price", (f"현재가 {fmt(price)} (선물 시세, 약 {ctx.get('delay_minutes') or 0}분 지연). MT5 가격을 읽지 못해 이 묶음의 가격은 선물 가격이다. "
+                        "트레이더의 계획 가격은 MT5 가격이라 선물과 직접 비교하면 안 된다"))
     if len(bars) >= 2:
         last = bars[-1][5]
         day = [b for b in bars if b[5] > last - 86400] if ctx["interval"] not in ("1d", "1wk", "1mo") else bars[-20:]
         hi, lo = max(b[2] for b in day), min(b[3] for b in day)
         label = "24시간" if ctx["interval"] not in ("1d", "1wk", "1mo") else "최근 20봉"
-        p.add("range", f"{label} 고가 {fmt(hi)} · 저가 {fmt(lo)} · 폭 {fmt(hi - lo)}")
+        p.add("range", f"{label} 고가 {lvl(hi)} · 저가 {lvl(lo)} · 폭 {fmt(hi - lo)}")
         recent = bars[-20:]
         avg = statistics.fmean(b[2] - b[3] for b in recent)
         p.add("bar_range", f"이 화면 봉의 평균 폭(최근 {len(recent)}봉) {fmt(avg)}")
@@ -142,7 +152,7 @@ def build_pack(ctx: Mapping[str, Any]) -> dict[str, Any]:
             rec = (f"과거 기록: 표본 {f['samples']}건, 적중 {f['win_rate'] * 100:.1f}%, 기준 대비 {f['edge_win_rate'] * 100:+.1f}%p, 판정 '{f.get('confidence') or '-'}'")
         else:
             rec = "과거 측정 없음(표본 0)"
-        p.add(f"forming{i}", f"형성 중 패턴(아직 확인 전): {f.get('label')}({way} 쪽), 확인 가격 {fmt(f.get('trigger'))}, {rec}")
+        p.add(f"forming{i}", f"형성 중 패턴(아직 확인 전): {f.get('label')}({way} 쪽), 확인 가격 {lvl(f.get('trigger'))}, {rec}")
     if not forming:
         p.add("forming0", "형성 중 패턴: 없음")
     for i, h in enumerate((ctx.get("hits") or [])[-2:]):
@@ -151,18 +161,17 @@ def build_pack(ctx: Mapping[str, Any]) -> dict[str, Any]:
         p.add(f"hit{i}", f"최근 완성 패턴: {h.get('label')}({way} 쪽), {h.get('time_label')} KST, {rec}")
     sess = (ctx.get("sessions") or [])[:1]
     for s in sess:
-        p.add("session", f"이번 세션({s.get('label')}) 고가 {fmt(s.get('high'))} · 저가 {fmt(s.get('low'))}")
+        p.add("session", f"이번 세션({s.get('label')}) 고가 {lvl(s.get('high'))} · 저가 {lvl(s.get('low'))}")
     p.add("research", "연구 기록: 10년 기록에서 단일 패턴도 닮은 차트도 비용을 빼면 일관된 방향 우위가 없었다")
 
-    # the account, at the futures level (broker prices + basis)
-    basis = (live or {}).get("basis") or 0.0
+    # the account: broker prices already
     acct = ctx.get("account") or {}
     if acct.get("positions"):
         mine = [x for x in ctx["snapshot"].get("positions", []) if x.get("symbol") == ctx["symbol"]]
         lots = sum(x["volume"] for x in mine)
-        avg_in = sum(x["price_open"] * x["volume"] for x in mine) / lots + basis if lots else None
+        avg_in = sum(x["price_open"] * x["volume"] for x in mine) / lots if lots else None
         sides = sorted({SIDE_KO[x["side"]] for x in mine})
-        p.add("account", (f"내 계좌 지금: {'·'.join(sides)} {len(mine)}건 합계 {lots:.2f}랏, 평균 진입가 {fmt(avg_in)}(선물 환산), "
+        p.add("account", (f"내 계좌 지금: {'·'.join(sides)} {len(mine)}건 합계 {lots:.2f}랏, 평균 진입가 {fmt(avg_in)}(MT5), "
                           f"평가손익 {acct.get('open_profit', 0):+,.2f}달러, 손실 방향 추가 {acct.get('adds_against', 0)}회"))
     else:
         p.add("account", "내 계좌 지금: 이 종목 포지션 없음")
@@ -180,6 +189,8 @@ def build_pack(ctx: Mapping[str, Any]) -> dict[str, Any]:
     p.add("plan", f"계획: {side} {float(plan.get('lots') or 0.01):.2f}랏, 가격 {fmt(plan.get('price') or price)}, 손절 {fmt(stop) if stop else '미정'}"
                   + (f", 이유: {note}" if note else ""))
     entry = float(plan.get("price") or price)
+    if plan.get("price") and avg and abs(entry - price) > 3 * avg:
+        p.add("entry_gap", f"계획 가격은 현재가에서 {fmt(abs(entry - price))} 떨어져 있다(평균 봉 폭의 {abs(entry - price) / avg:.1f}배). 지금 체결이 아니라 그 가격까지 기다리는 계획인지 확인할 것")
     if stop:
         dist = abs(entry - float(stop))
         wrong = (plan["side"] == "long" and stop >= entry) or (plan["side"] == "short" and stop <= entry)
@@ -213,27 +224,42 @@ def build_pack(ctx: Mapping[str, Any]) -> dict[str, Any]:
 # --------------------------------------------------------------------------
 # collecting what the pack needs (runs on the operator's machine)
 # --------------------------------------------------------------------------
-def live_basis(repo: Any, symbol: str) -> dict[str, Any] | None:
-    """The MT5 live price shifted to the futures, with the median gap over the minutes both feeds have."""
+BASIS_MAX_AGE_SECONDS = 6 * 3600   # the futures-minus-broker gap drifts slowly; an older MT5 row still measures it
+
+
+def live_basis(repo: Any, symbol: str, *, now: datetime | None = None) -> dict[str, Any] | None:
+    """The gap between the futures (the chart) and the MT5 broker price, as the median over the minutes
+    both feeds have. ``fresh`` says whether the MT5 quote itself is live; a stale row still gives the gap."""
 
     from .data import fetch_bars
     from .mt5_live import LIVE_KEY, live_view
 
-    view = live_view(repo.goldlab_account_get(LIVE_KEY), symbol)
-    if not view.get("fresh"):
+    now = now or datetime.now(timezone.utc)
+    row = repo.goldlab_account_get(LIVE_KEY)
+    item = ((row or {}).get("symbols") or {}).get(symbol)
+    if not item or not item.get("m1"):
         return None
     try:
-        fut = {int(b.timestamp.timestamp()): b.close for b in fetch_bars(symbol, interval="1m", days=1).bars[:-1]}
+        age = (now - datetime.fromisoformat(str(row.get("read_at")))).total_seconds()
+    except ValueError:
+        return None
+    if age > BASIS_MAX_AGE_SECONDS:
+        return None
+    try:
+        # a one-day request comes back empty at some hours; two days always covers the last 40 minutes
+        fut = {int(b.timestamp.timestamp()): b.close for b in fetch_bars(symbol, interval="1m", days=2).bars[:-1]}
     except Exception:
         return None
-    gaps = [fut[m[0]] - m[4] for m in view["m1"][:-1] if m[0] in fut]
+    gaps = [fut[m[0]] - m[4] for m in item["m1"][:-1] if m[0] in fut]
     if len(gaps) < 5:
         return None
     basis = statistics.median(gaps)
-    mid = (view["bid"] + view["ask"]) / 2
+    mid = (float(item["bid"]) + float(item["ask"])) / 2
     if abs(basis) > mid * 0.03:
         return None
-    return {"basis": basis, "n": len(gaps), "broker_mid": mid, "price": mid + basis, "broker_symbol": view.get("broker_symbol")}
+    fresh = bool(live_view(row, symbol, now=now).get("fresh"))
+    return {"basis": basis, "n": len(gaps), "broker_mid": mid, "fresh": fresh, "age_minutes": round(age / 60),
+            "broker_symbol": item.get("broker_symbol")}
 
 
 def gather(repo: Any, request: Mapping[str, Any], *, now: datetime | None = None) -> dict[str, Any]:
@@ -244,15 +270,21 @@ def gather(repo: Any, request: Mapping[str, Any], *, now: datetime | None = None
     now = now or datetime.now(timezone.utc)
     symbol, interval = request["symbol"], request.get("interval") or "15m"
     frame = build_gold_frame(repo=repo, symbol=symbol, interval=interval, bars=300)
-    live = live_basis(repo, symbol)
-    price = live["price"] if live else frame["last_price"]
+    live = live_basis(repo, symbol, now=now)
+    # The trader writes plans in MT5 (broker) prices, so the whole pack is in MT5 prices:
+    # chart levels come down by the measured gap. No gap, no conversion, and the pack says so.
+    if live and live["fresh"]:
+        price, source = live["broker_mid"], "mt5"
+    elif live:
+        price, source = frame["last_price"] - live["basis"], "converted"
+    else:
+        price, source = frame["last_price"], "futures"
     panel = pattern_panel(repo, symbol, now=now)
     snapshot = panel.get("_snapshot") or {}
     acct = panel.get("live") or {}
     plan = dict(request.get("plan") or {})
     entry = float(plan.get("price") or price)
-    broker_entry = entry - live["basis"] if live else entry
-    after = hypothetical_state(snapshot, symbol, plan, broker_entry, panel.get("_day_range")) if snapshot else {}
+    after = hypothetical_state(snapshot, symbol, plan, entry, panel.get("_day_range")) if snapshot else {}
     stop_min = None
     if acct.get("last_stopout_at"):
         try:
@@ -262,6 +294,7 @@ def gather(repo: Any, request: Mapping[str, Any], *, now: datetime | None = None
     name = next((s["name"] for s in GOLD_SYMBOLS if s["key"] == symbol), symbol)
     return {
         "symbol": symbol, "symbol_name": name, "interval": interval, "now": now, "bars": frame["bars"], "price": price, "live": live,
+        "price_source": source,
         "delay_minutes": round((frame.get("delay_seconds") or 0) / 60), "forming": frame.get("forming"), "hits": frame.get("hits"),
         "sessions": frame.get("session_rows"), "account": acct, "snapshot": snapshot, "after": after, "plan": plan,
         "stopout_minutes": stop_min, "review": panel.get("review"), "review_is_other_account": panel.get("review_is_other_account"),
@@ -332,7 +365,15 @@ SYSTEM = """당신은 금·나스닥 선물 트레이더 본인이 곧 실행하
 3. 매수·매도·진입·청산하라는 지시, '하는 게 좋다/낫다/유리하다' 같은 권유, 가격이 오르거나 내릴 것이라는 예측은 쓰지 않습니다. 계획 자체를 설명할 때는 '계획'이라고 부릅니다.
 4. 이 연구소의 10년 기록에서 단일 패턴은 비용 뒤 일관된 방향 우위가 없었습니다. 표본이 작거나 확인 전인 패턴, 보정을 통과하지 못한 기록을 근거로 과대 해석하지 않습니다.
 5. 트레이더의 계획에 맞장구치지 않습니다. 증거가 계획을 받치면 받친다고, 아니면 아니라고 씁니다. '이 계획대로 들어가면' 항목과 '내 과거 기록' 항목이 있으면 반드시 다룹니다.
-6. 한국어로, 쉬운 말과 짧은 문장으로 씁니다. 출력은 JSON 객체 하나뿐입니다."""
+6. 가격은 트레이더가 보는 MT5 가격으로 씁니다. 증거 팩이 이미 MT5 가격으로 바꿔 두었습니다(팩이 선물 가격이라고 밝힌 경우만 예외).
+7. 출력은 JSON 객체 하나뿐입니다.
+
+글쓰기 (트레이더가 차트를 보다가 10초 안에 읽는 글입니다)
+- 해요체로 통일합니다. 한 항목은 한 문장, 60자 안쪽으로 씁니다.
+- 추상어 대신 가격·거리·횟수 같은 구체 숫자로 말합니다. "우위가 불분명하다"보다 "박스 하단 이탈 확인 가격(팩의 숫자)에는 아직 닿지 않았어요"처럼 씁니다.
+- 쓰지 않을 말: "~라는 점", "~것입니다", "~에 대해", "~를 통해", "~에 있어", "주목할 만하다", "중요하다", "시사한다", "~로 보입니다"의 반복, 문장 첫머리의 "다만/또한/따라서" 반복.
+- 같은 내용을 섹션마다 되풀이하지 않습니다. "증거 팩", "팩", "E번호" 같은 내부 용어는 본문에 쓰지 않습니다(근거 번호는 evidence 배열에만).
+- 10년 연구 결론("단일 패턴은 비용 뒤 우위가 없었다")은 전체에서 한 번만, 필요할 때만 씁니다."""
 
 ANALYST_DRAFT = """아래 증거 팩만 근거로 트레이더의 계획을 점검하세요.
 
@@ -366,9 +407,17 @@ VERIFIER = """당신은 검증자입니다. 아래 초안과 비판의 모든 �
 
 {pack}"""
 
-ANALYST_FINAL = """초안, 비판, 검증 결과를 반영해 최종 점검을 쓰세요. 검증이 틀렸다고 한 문장은 고치거나 지우고, 빠졌다고 한 경고는 넣으세요. 비판 중 맞는 것은 against나 my_pattern_warning에 반영하고, 반영하지 않은 가장 강한 비판 하나는 dissent에 남깁니다.
+ANALYST_FINAL = """초안, 비판, 검증 결과를 반영해 최종 점검을 쓰세요. 검증이 틀렸다고 한 문장은 고치거나 지우고, 빠졌다고 한 경고는 넣으세요. 반영하지 않은 가장 강한 비판 하나는 dissent에 남깁니다.
 
-출력 형식: {{"summary": [...], "for": [...], "against": [...], "invalidation": [...], "my_pattern_warning": [...], "dissent": [...]}}
+트레이더는 차트를 보면서 이 글을 읽습니다. 짧고 구체적으로, 가장 중요한 것부터 씁니다. 섹션별 최대 개수를 넘기지 마세요.
+- headline (1개): 이 계획을 한 문장으로 정리. 증거가 계획을 받치는지, 약한지, 어긋나는지가 드러나게.
+- checks (최대 3개): 들어가기 전에 꼭 볼 점. 가격·거리·횟수를 넣어서.
+- my_pattern_warning (최대 2개): 내 계좌·내 과거 패턴에서 걸리는 것. 없으면 빈 배열.
+- invalidation (최대 2개): 이 계획의 이유가 틀렸다고 볼 가격이나 조건.
+- for (최대 3개), against (최대 3개): 자세히 보기에 접어 둘 근거.
+- dissent (최대 1개): 반영하지 않은 가장 강한 비판.
+
+출력 형식: {{"headline": [...], "checks": [...], "my_pattern_warning": [...], "invalidation": [...], "for": [...], "against": [...], "dissent": [...]}}
 
 [초안]
 {draft}
@@ -463,7 +512,8 @@ def run(pack: Mapping[str, Any], people: Mapping[str, Participant], budget: Budg
         budget, parse_retries=1)
     turns.append(final_turn)
     if final_turn["ok"]:
-        sections = statements(final_turn["output"], SECTIONS + ("dissent",))
+        sections = statements(final_turn["output"], FINAL_SECTIONS)
+        sections = {k: v[:FINAL_CAPS.get(k, 3)] for k, v in sections.items()}
     else:
         degraded.append("최종 정리 실패: 초안을 사용")
         sections = {**draft, "dissent": critique[:1]}
@@ -492,7 +542,8 @@ def answer(repo: Any, row: Mapping[str, Any], *, people: Mapping[str, Participan
         **out,
         "pack": pack["items"],
         "price": ctx["price"],
-        "price_source": "mt5" if ctx.get("live") else "delayed",
+        "price_source": ctx.get("price_source") or ("mt5" if ctx.get("live") else "futures"),
+        "basis": (ctx.get("live") or {}).get("basis"),
         # the warning box takes its colour from these, not from the models' wording
         "levels": {"now": (ctx.get("account") or {}).get("level_name") or "grey", "after": (ctx.get("after") or {}).get("level_name") or "grey",
                    "stopout_minutes": ctx.get("stopout_minutes")},
