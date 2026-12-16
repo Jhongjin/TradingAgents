@@ -20,7 +20,8 @@ def ctx(plan, *, after=None, review=None):
         "symbol": "GC=F", "symbol_name": "COMEX 금 선물", "interval": "15m", "now": NOW, "bars": bars, "price": 3740.5,
         "live": {"basis": 21.0, "n": 30, "fresh": True, "broker_symbol": "XAUUSD.e"}, "price_source": "mt5", "forming": [{"label": "박스 상단 돌파", "direction": "bullish", "trigger": 3745.0, "distance": 0.001, "samples": 18,
                                                      "win_rate": 0.61, "edge_win_rate": 0.09, "confidence": "기준 미달"}],
-        "hits": [], "sessions": [{"label": "아시아", "high": 3744.0, "low": 3721.0}],
+        "hits": [], "sessions": [{"label": "아시아", "high": 3730.0, "low": 3710.0, "start_index": 0, "end_index": 20},      # grouped by session,
+                                 {"label": "런던", "high": 3744.0, "low": 3721.0, "start_index": 25, "end_index": 39}],    # not by time
         "account": {"positions": 2, "adds_against": 1, "open_profit": -11.0, "level_name": "amber", "reasons": ["손실 중 추가 1회"], "buffer_days": 0.8},
         "snapshot": snapshot(), "after": after or {}, "plan": plan, "stopout_minutes": 12, "review": review, "review_is_other_account": True,
     }
@@ -50,7 +51,7 @@ def test_pack_carries_plan_stop_distance_rules_and_no_account_identity():
 def test_chart_levels_are_given_in_mt5_prices():
     text = pack_text(build_pack(ctx({"side": "short", "price": 3693.7, "stop": 3695.0, "lots": 0.01})))
     assert "확인 가격 3,724.0" in text                  # trigger 3745.0 on the futures chart, 21.0 above MT5
-    assert "고가 3,723.0 · 저가 3,700.0" in text         # the session high/low, moved the same way
+    assert "지금 세션(런던) 고가 3,723.0 · 저가 3,700.0" in text   # the session going on now, moved the same way
     assert "현재가에서 46.8 떨어져" in text              # 3740.5 now vs 3693.7 planned: a resting order, not a fill
     futures = ctx({"side": "short", "price": 3693.7, "lots": 0.01})
     futures.update(live=None, price_source="futures")

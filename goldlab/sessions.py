@@ -105,6 +105,21 @@ def session_windows(bars: Sequence[Bar], session: Session) -> list[dict]:
     return windows
 
 
+def current_session(rows: Sequence[dict], last_index: int) -> dict | None:
+    """The session the newest bar is in (the later-starting one when two overlap), else the one that ended last.
+
+    ``session_summary`` groups rows by session, so its first row is the newest Asia window,
+    not the session going on now."""
+
+    rows = [r for r in rows if r.get("end_index") is not None]
+    if not rows:
+        return None
+    live = [r for r in rows if r["end_index"] == last_index]
+    if live:
+        return {**max(live, key=lambda r: r["start_index"]), "live": True}
+    return {**max(rows, key=lambda r: r["end_index"]), "live": False}
+
+
 def all_session_windows(bars: Sequence[Bar], sessions: Iterable[Session] = SESSIONS) -> list[dict]:
     windows: list[dict] = []
     for session in sessions:

@@ -108,3 +108,31 @@ def test_panel_file_is_written_for_an_open_chart(tmp_path):
     out = read_kv(tmp_path / "panel_XAUUSD.e.txt")
     assert out["interval"] == "15m" and out["light"].startswith("grey") and out["budget"] == "0.5\t5.0"
     assert (tmp_path / "panel_XAUUSD.e.txt").read_bytes().count(b"\r\n") >= 5
+
+def test_the_checklist_marks_each_check_and_never_passes():
+    from goldlab.mt5_panel import plan_gates
+
+    view = {"price": 3662.3, "avg": 3.0,
+            "forming": [{"label": "박스 하단 이탈", "direction": "bearish", "trigger": 3663.1},
+                        {"label": "박스 상단 돌파", "direction": "bullish", "trigger": 3684.3}],
+            "hits": [{"label": "인사이드 바", "direction": "bullish", "time_label": "14:07", "age": 3}],
+            "session": {"label": "아시아", "high": 3690.0, "low": 3670.8, "live": False}}
+    gates = {g[2]: g[1:] for g in plan_gates(view, {"side": "long", "price": None, "stop": 3660.0}, {"level_name": "grey", "reasons": []})}
+    assert gates["손절"][0] == "✕" and "0.8배" in gates["손절"][2]           # 2.3 away on a 3.0 bar
+    assert gates["근거"] == ["–", "근거", "인사이드 바 완성 14:07"]
+    assert gates["반대 신호"][0] == "△" and "3,663.10" in gates["반대 신호"][2]
+    assert gates["세션"] == ["✕", "세션", "아시아(끝남) 저가 3,670.80 아래에서 롱"]
+    assert gates["내 패턴"] == ["–", "내 패턴", "계획 뒤 회색 · 걸린 규칙 없음"]
+    short = {g[2]: g[1] for g in plan_gates(view, {"side": "short", "price": 3700.0, "stop": 3690.0}, None)}
+    assert short["손절"] == "✕" and short["진입 거리"] == "△" and "내 패턴" not in short
+    marks = {g[1] for g in plan_gates(view, {"side": "long", "stop": None}, None)}
+    assert marks <= {"✕", "△", "–"}
+
+
+def test_the_session_now_is_not_the_first_row():
+    from goldlab.sessions import current_session
+
+    rows = [{"label": "아시아", "start_index": 0, "end_index": 20}, {"label": "런던", "start_index": 25, "end_index": 39},
+            {"label": "뉴욕", "start_index": 33, "end_index": 39}]
+    assert current_session(rows, 39)["label"] == "뉴욕" and current_session(rows, 39)["live"]
+    assert current_session(rows[:1], 39) == {**rows[0], "live": False}

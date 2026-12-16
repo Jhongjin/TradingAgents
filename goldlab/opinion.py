@@ -159,9 +159,11 @@ def build_pack(ctx: Mapping[str, Any]) -> dict[str, Any]:
         way = "상승" if h.get("direction") == "bullish" else "하락"
         rec = f"표본 {h['samples']}건, 적중 {h['win_rate'] * 100:.1f}%, 판정 '{h.get('confidence') or '-'}'" if h.get("samples") else "과거 측정 없음"
         p.add(f"hit{i}", f"최근 완성 패턴: {h.get('label')}({way} 쪽), {h.get('time_label')} KST, {rec}")
-    sess = (ctx.get("sessions") or [])[:1]
-    for s in sess:
-        p.add("session", f"이번 세션({s.get('label')}) 고가 {lvl(s.get('high'))} · 저가 {lvl(s.get('low'))}")
+    from .sessions import current_session
+
+    s = current_session(ctx.get("sessions") or [], len(bars) - 1)
+    if s:
+        p.add("session", f"{'지금 세션' if s['live'] else '직전 세션'}({s.get('label')}) 고가 {lvl(s.get('high'))} · 저가 {lvl(s.get('low'))}")
     p.add("research", "연구 기록: 10년 기록에서 단일 패턴도 닮은 차트도 비용을 빼면 일관된 방향 우위가 없었다")
 
     # the account: broker prices already

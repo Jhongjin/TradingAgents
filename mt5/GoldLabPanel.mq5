@@ -287,6 +287,7 @@ double LinePrice(const string name)
 void UpdatePlanText()
   {
    LineTags();
+   WriteChartInfo();             // the checklist follows the lines within a few seconds
    double e = LinePrice(PFX + "entry"), s = LinePrice(PFX + "stop");
    int x = g_x + S(10), maxw = g_w - S(20);
    int lh = TextH(8, FONT) + S(3);
@@ -398,6 +399,11 @@ void WriteChartInfo()
    if(h == INVALID_HANDLE) return;
    FileWriteString(h, "broker\t" + _Symbol + "\r\n");
    FileWriteString(h, "period\t" + PeriodName() + "\r\n");
+   double e = LinePrice(PFX + "entry"), s = LinePrice(PFX + "stop");
+   FileWriteString(h, "side\t" + g_side + "\r\n");
+   FileWriteString(h, "price\t" + (e > 0 ? DoubleToString(e, _Digits) : "") + "\r\n");
+   FileWriteString(h, "stop\t" + (s > 0 ? DoubleToString(s, _Digits) : "") + "\r\n");
+   FileWriteString(h, "lots\t" + ObjectGetString(0, PFX + "lots", OBJPROP_TEXT) + "\r\n");
    FileClose(h);
   }
 
@@ -456,6 +462,28 @@ void Row(int &y, const string text, color clr, int size = 9, string font = FONT,
    y += gapAfter;
   }
 
+// one checklist line: mark · name · text (the text wraps under itself)
+void Gate(int &y, const string mark, const string name, const string text)
+  {
+   if(g_rows >= MAXROWS) return;
+   color mc = mark == "✕" ? clrRed : (mark == "△" ? clrDarkOrange : C'150,150,160');
+   int x = g_x + S(12), tx = x + S(84);
+   string id = IntegerToString(g_rows);
+   Label(PFX + "gm" + id, x, y, mark, mc, 9, FONT_B);
+   Label(PFX + "gn" + id, x + S(16), y, name, C_INK, 9, FONT_B);
+   string parts[];
+   int n = Wrap(text, g_x + g_w - S(12) - tx, 9, FONT, parts);
+   int lh = TextH(9, FONT) + S(3);
+   for(int i = 0; i < n && g_rows < MAXROWS; i++)
+     {
+      Label(PFX + "r" + IntegerToString(g_rows), tx, y, parts[i], mark == "–" ? C_SUB : C_BODY, 9, FONT);
+      ObjectDelete(0, PFX + "b" + IntegerToString(g_rows));
+      g_rows++;
+      y += lh;
+     }
+   y += S(2);
+  }
+
 void Heading(int &y, const string text, color clr)
   {
    y += S(4);
@@ -494,8 +522,8 @@ void ReadPanel()
      }
    if(fresh && ShowLevels) { ObjectsDeleteAll(0, PFX + "lv"); ObjectsDeleteAll(0, PFX + "hit"); }
    int lv = 0, hit = 0;
-   string oh = "", oc[], ow[], oi[];
-   ArrayResize(oc, 0); ArrayResize(ow, 0); ArrayResize(oi, 0);
+   string oh = "", oc[], ow[], oi[], gm[], gn[], gt[];
+   ArrayResize(oc, 0); ArrayResize(ow, 0); ArrayResize(oi, 0); ArrayResize(gm, 0); ArrayResize(gn, 0); ArrayResize(gt, 0);
    for(int i = 0; i < n; i++)
      {
       string f[];
@@ -513,6 +541,12 @@ void ReadPanel()
       else if(key == "ow" && k >= 2) { int m = ArraySize(ow); ArrayResize(ow, m + 1); ow[m] = f[1]; }
       else if(key == "oi" && k >= 2) { int m = ArraySize(oi); ArrayResize(oi, m + 1); oi[m] = f[1]; }
       else if(key == "olv" && k >= 3) { lvNow = f[1]; lvAfter = f[2]; }
+      else if(key == "gate" && k >= 4)
+        {
+         int m = ArraySize(gm);
+         ArrayResize(gm, m + 1); ArrayResize(gn, m + 1); ArrayResize(gt, m + 1);
+         gm[m] = f[1]; gn[m] = f[2]; gt[m] = f[3];
+        }
       else if(key == "level" && k >= 4 && fresh && ShowLevels)
         {
          double p = StringToDouble(f[1]);
@@ -576,6 +610,20 @@ void ReadPanel()
    y += S(2);
    Row(y, st, sc, 8);
    Row(y, budget, C_FAINT, 8);
+
+   // the checklist: plain code on the numbers already on the chart, no model, follows the lines
+   ObjectsDeleteAll(0, PFX + "gm");
+   ObjectsDeleteAll(0, PFX + "gn");
+   if(connected && ArraySize(gm) > 0)
+     {
+      y += S(6);
+      Rect(PFX + "sep3", g_x + S(10), y, g_w - S(20), 1, C'215,215,225', C'215,215,225');
+      y += S(6);
+      Row(y, "점검표 · 선을 옮기면 몇 초 안에 바뀝니다", C_SUB, 8, FONT_B, false, S(2));
+      for(int i = 0; i < ArraySize(gm); i++) Gate(y, gm[i], gn[i], gt[i]);
+     }
+   else
+      ObjectDelete(0, PFX + "sep3");
 
    // 3. the answer
    if(!g_folded && status == "done")
@@ -642,6 +690,8 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       UpdatePlanText();
    else if(id == CHARTEVENT_OBJECT_DELETE && (sparam == PFX + "entry" || sparam == PFX + "stop"))
       UpdatePlanText();
+   else if(id == CHARTEVENT_OBJECT_ENDEDIT && sparam == PFX + "lots")
+      WriteChartInfo();
    else if(id == CHARTEVENT_CHART_CHANGE)
      {
       // the one-click trading box was switched on or off (Alt+T): move out of its way

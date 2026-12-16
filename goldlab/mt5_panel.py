@@ -141,6 +141,109 @@ def chart_lines(frame: Mapping[str, Any], basis: float) -> list[list[Any]]:
     return out
 
 
+RECENT_BARS = 10      # a completed pattern counts for the checklist this many bars back
+
+
+def chart_view(frame: Mapping[str, Any], basis: float, price: float) -> dict[str, Any]:
+    """What the checklist needs from the chart, in broker prices."""
+
+    from .sessions import current_session
+
+    bars = frame.get("bars") or []
+    recent = bars[-20:]
+    avg = sum(b[2] - b[3] for b in recent) / len(recent) if recent else None
+    forming = [{"label": f.get("label") or "", "direction": f.get("direction"), "trigger": float(f["trigger"]) - basis}
+               for f in sorted(frame.get("forming") or [], key=lambda f: abs(f.get("distance") or 0)) if f.get("trigger") is not None]
+    hits = [{"label": h.get("label") or "", "direction": h.get("direction"), "time_label": h.get("time_label") or "",
+             "age": len(bars) - 1 - h["index"]} for h in frame.get("hits") or [] if h.get("index") is not None]
+    s = current_session(frame.get("session_rows") or [], len(bars) - 1)
+    session = {"label": s["label"], "high": s["high"] - basis, "low": s["low"] - basis, "live": s["live"]} if s else None
+    return {"price": price, "avg": avg, "forming": forming, "hits": hits, "session": session}
+
+
+def plan_gates(view: Mapping[str, Any], plan: Mapping[str, Any], after: Mapping[str, Any] | None) -> list[list[Any]]:
+    """The checklist: one line per check, worked out in plain code from numbers already on the chart.
+
+    Marks are ✕ (against the plan), △ (look again) and – (nothing found). There is no
+    pass mark: "nothing found" is not "safe"."""
+
+    side = plan.get("side") if plan.get("side") in ("long", "short") else "long"
+    price, avg = float(view["price"]), view.get("avg")
+    entry = float(plan.get("price") or price)
+    stop = plan.get("stop")
+    want = "bullish" if side == "long" else "bearish"
+    f1 = lambda v: f"{v:,.2f}"      # noqa: E731  broker prices carry two decimals on the chart
+    out: list[list[Any]] = []
+
+    # 1. the stop
+    if not stop:
+        out.append(["gate", "✕", "손절", "미정 · 선을 놓으세요"])
+    elif (side == "long" and stop >= entry) or (side == "short" and stop <= entry):
+        out.append(["gate", "✕", "손절", f"진입 {'아래' if side == 'long' else '위'}에 있어야 해요"])
+    else:
+        dist = abs(entry - float(stop))
+        r = dist / avg if avg else None
+        if r is None:
+            out.append(["gate", "–", "손절", f"거리 {f1(dist)}"])
+        elif r < 1:
+            out.append(["gate", "✕", "손절", f"거리 {f1(dist)} · 평균 봉 {r:.1f}배, 봉 하나 안"])
+        elif r < 2:
+            out.append(["gate", "△", "손절", f"거리 {f1(dist)} · 평균 봉 {r:.1f}배, 가까운 편"])
+        else:
+            out.append(["gate", "–", "손절", f"거리 {f1(dist)} · 평균 봉 {r:.1f}배"])
+
+    # 2. a pattern on the plan's side
+    same_hit = next((h for h in reversed(view.get("hits") or []) if h["direction"] == want and h["age"] <= RECENT_BARS), None)
+    same_forming = next((f for f in view.get("forming") or [] if f["direction"] == want), None)
+    if same_hit:
+        out.append(["gate", "–", "근거", f"{same_hit['label']} 완성 {same_hit['time_label']}"])
+    elif same_forming:
+        out.append(["gate", "△", "근거", f"{same_forming['label']} 확인 전 · {f1(same_forming['trigger'])}"])
+    else:
+        out.append(["gate", "△", "근거", "받치는 패턴 없음"])
+
+    # 3. the other side
+    other = "bearish" if want == "bullish" else "bullish"
+    way = "하락" if other == "bearish" else "상승"
+    opp_hit = next((h for h in reversed(view.get("hits") or []) if h["direction"] == other and h["age"] <= RECENT_BARS), None)
+    opp_forming = next((f for f in view.get("forming") or [] if f["direction"] == other and avg and abs(price - f["trigger"]) <= 2 * avg), None)
+    if opp_hit:
+        out.append(["gate", "✕", "반대 신호", f"{opp_hit['label']}({way}) 완성 {opp_hit['time_label']}"])
+    elif opp_forming:
+        out.append(["gate", "△", "반대 신호", f"{opp_forming['label']}({way}) 확인 가격 {f1(opp_forming['trigger'])} 근처"])
+    else:
+        out.append(["gate", "–", "반대 신호", f"최근 {RECENT_BARS}봉 안에 없음"])
+
+    # 4. where the price sits in the session
+    s = view.get("session")
+    if s:
+        name = f"{s['label']}{'' if s['live'] else '(끝남)'}"
+        near = avg or 0
+        if side == "long" and price < s["low"]:
+            out.append(["gate", "✕", "세션", f"{name} 저가 {f1(s['low'])} 아래에서 롱"])
+        elif side == "short" and price > s["high"]:
+            out.append(["gate", "✕", "세션", f"{name} 고가 {f1(s['high'])} 위에서 숏"])
+        elif side == "long" and 0 <= s["high"] - entry <= near:
+            out.append(["gate", "△", "세션", f"{name} 고가 {f1(s['high'])} 바로 아래"])
+        elif side == "short" and 0 <= entry - s["low"] <= near:
+            out.append(["gate", "△", "세션", f"{name} 저가 {f1(s['low'])} 바로 위"])
+        else:
+            out.append(["gate", "–", "세션", f"{name} 고 {f1(s['high'])} · 저 {f1(s['low'])}"])
+
+    # 5. a price away from the market
+    if plan.get("price") and avg and abs(entry - price) > 3 * avg:
+        out.append(["gate", "△", "진입 거리", f"현재가와 {f1(abs(entry - price))} 차이 · 기다리는 계획?"])
+    else:
+        out.append(["gate", "–", "진입 거리", "현재가 근처" if plan.get("price") else "지금 가격으로 계산"])
+
+    # 6. my pattern, as it would read once filled
+    if after is not None:
+        level = after.get("level_name") or "grey"
+        why = ", ".join(after.get("reasons") or []) or "걸린 규칙 없음"
+        out.append(["gate", {"red": "✕", "amber": "△"}.get(level, "–"), "내 패턴", f"계획 뒤 {LEVEL_KO.get(level, '회색')} · {why}"])
+    return out
+
+
 def light_line(panel: Mapping[str, Any]) -> list[Any]:
     live = panel.get("live") or {}
     level = live.get("level_name") or "grey"
@@ -185,6 +288,7 @@ class Bridge:
         self.folder = folder or common_dir()
         self.cache: dict[tuple[str, str], tuple[float, list[list[Any]]]] = {}
         self.messages: dict[str, tuple[float, str]] = {}
+        self.views: dict[tuple[str, str], dict[str, Any]] = {}      # what the checklist needs, refreshed with the levels
 
     def take_requests(self) -> int:
         n = 0
@@ -203,6 +307,11 @@ class Bridge:
         return n
 
     def charts(self) -> dict[str, str]:
+        return {b: PERIOD_INTERVAL.get(f.get("period", ""), "15m") for b, f in self.chart_files().items()}
+
+    def chart_files(self) -> dict[str, dict[str, str]]:
+        """Each open panel's chart file: symbol, timeframe, and the plan lines as they sit now."""
+
         out = {}
         for path in self.folder.glob("chart_*.txt"):
             try:
@@ -212,7 +321,7 @@ class Bridge:
             except (OSError, UnicodeDecodeError):
                 continue
             if fields.get("broker") and lab_symbol(fields["broker"]):
-                out[fields["broker"]] = PERIOD_INTERVAL.get(fields.get("period", ""), "15m")
+                out[fields["broker"]] = fields
         return out
 
     def _slow(self, broker: str, interval: str, now: datetime) -> list[list[Any]]:
@@ -230,21 +339,42 @@ class Bridge:
         symbol = lab_symbol(broker)
         live = live_basis(self.repo, symbol, now=now)
         lines: list[list[Any]] = []
+        panel = pattern_panel(self.repo, symbol, now=now)
         if live:
             frame = build_gold_frame(repo=self.repo, symbol=symbol, interval=interval, bars=300)
             lines.append(["basis", round(live["basis"], 2), live["n"]])
             lines += chart_lines(frame, live["basis"])
+            self.views[key] = {**chart_view(frame, live["basis"], live["broker_mid"]), "symbol": symbol,
+                               "snapshot": panel.get("_snapshot") or {}, "day_range": panel.get("_day_range")}
         else:
             lines.append(["basis", "", 0])       # no gap measured: no chart levels (they would sit at futures prices)
-        lines.append(light_line(pattern_panel(self.repo, symbol, now=now)))
+            self.views.pop(key, None)
+        lines.append(light_line(panel))
         self.cache[key] = (time.monotonic(), lines)
         return lines
+
+    def gates(self, broker: str, interval: str, fields: Mapping[str, str]) -> list[list[Any]]:
+        view = self.views.get((broker, interval))
+        if not view:
+            return [["gate", "–", "점검표", "MT5 가격을 못 읽어 계산하지 않았어요"]]
+        plan = {"side": fields.get("side") or "long", "price": _num(fields.get("price")), "stop": _num(fields.get("stop")),
+                "lots": _num(fields.get("lots")) or 0.01}
+        after = None
+        if view.get("snapshot"):
+            from .opinion import hypothetical_state
+
+            try:
+                after = hypothetical_state(view["snapshot"], view["symbol"], plan, plan["price"] or view["price"], view.get("day_range"))
+            except Exception:
+                after = None
+        return plan_gates(view, plan, after)
 
     def write_panels(self, now: datetime | None = None) -> int:
         from .opinion import WORKER_KEY, daily_cap, day_start
 
         now = now or datetime.now(timezone.utc)
-        charts = self.charts()
+        files = self.chart_files()
+        charts = {b: PERIOD_INTERVAL.get(f.get("period", ""), "15m") for b, f in files.items()}
         if not charts:
             return 0
         spent = self.repo.goldlab_opinion_spent(day_start(now))
@@ -262,6 +392,10 @@ class Bridge:
                 lines += self._slow(broker, interval, now)
             except Exception as exc:                # the plan check status still goes out
                 lines.append(["error", f"차트 정보를 못 읽었습니다: {exc.__class__.__name__}"])
+            try:
+                lines += self.gates(broker, interval, files[broker])
+            except Exception as exc:
+                lines.append(["gate", "–", "점검표", f"계산 실패: {exc.__class__.__name__}"])
             mine = [r for r in recent if r["symbol"] == symbol]
             # the one being answered first: a newer queued row must not hide its progress
             pick = next((r for r in mine if r["status"] == "running"), None) or next((r for r in mine if r["status"] == "queued"), None) \
