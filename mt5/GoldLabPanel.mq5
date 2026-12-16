@@ -41,7 +41,9 @@ string g_updated = "";
 int    g_rows    = 0;
 double g_s       = 1.0;      // screen scale: object sizes are pixels, fonts follow Windows scaling
 int    g_x = 0, g_y = 0, g_w = 0;
-int    g_planY = 0, g_dynY = 0;
+int    g_planY = 0, g_dynY = 0, g_goY = 0;
+bool   g_busy = false;        // a request from this chart is queued or being answered
+uint   g_sentAt = 0;          // GetTickCount of the last send: one click, one request
 string g_local = "";         // a message from this panel (sent / failed), shown until the worker answers
 color  g_localClr = C_SUB;
 datetime g_localUntil = 0;
@@ -259,12 +261,20 @@ void BuildPanel()
    y += S(32);
    g_planY = y;
    y += S(40);
-   Button(PFX + "go", x, y, g_w - S(20), S(30), "의견 받기", C'17,24,39', clrWhite, 10);
+   g_goY = y;
+   GoButton();
    y += S(40);
    Rect(PFX + "sep", g_x + S(10), y, g_w - S(20), 1, C'215,215,225', C'215,215,225');
    g_dynY = y + S(8);
    UpdatePlanText();
    ChartRedraw();
+  }
+
+void GoButton()
+  {
+   bool wait = g_busy || (g_sentAt > 0 && GetTickCount() - g_sentAt < 15000);
+   Button(PFX + "go", g_x + S(10), g_goY, g_w - S(20), S(30), wait ? "결과 기다리는 중 · 2~6분" : "의견 받기",
+          wait ? C'150,150,162' : C'17,24,39', clrWhite, 10);
   }
 
 double LinePrice(const string name)
@@ -383,6 +393,8 @@ void SendRequest()
    StringReplace(done, ".tmp", ".txt");
    if(!FileMove(tmp, FILE_COMMON, done, FILE_COMMON | FILE_REWRITE))
      { SetStat("요청을 넘기지 못했습니다", clrRed); return; }
+   g_sentAt = GetTickCount();
+   GoButton();
    SetStat("보내는 중 · 처리 프로그램이 받으면 단계가 표시됩니다", C_SUB);
   }
 
@@ -508,6 +520,8 @@ void ReadPanel()
         }
      }
    if(fresh) g_updated = updated;
+   g_busy = status == "queued" || status == "running";
+   GoButton();
 
    // ---- the part that varies, top to bottom ----
    g_rows = 0;
@@ -584,7 +598,14 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       if(sparam == PFX + "long")  SetSide("long");
       else if(sparam == PFX + "short") SetSide("short");
       else if(sparam == PFX + "lines") { PlaceLines(); ObjectSetInteger(0, sparam, OBJPROP_STATE, false); }
-      else if(sparam == PFX + "go")    { ObjectSetInteger(0, sparam, OBJPROP_STATE, false); SendRequest(); }
+      else if(sparam == PFX + "go")
+        {
+         ObjectSetInteger(0, sparam, OBJPROP_STATE, false);
+         if(g_busy || (g_sentAt > 0 && GetTickCount() - g_sentAt < 15000))
+            SetStat("앞 요청의 결과를 기다리는 중입니다", C_SUB);
+         else
+            SendRequest();
+        }
       else if(sparam == PFX + "fold")  { g_folded = !g_folded; BuildPanel(); ReadPanel(); }
       ChartRedraw();
      }

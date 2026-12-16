@@ -77,6 +77,29 @@ def test_bridge_queues_a_panel_request_and_removes_the_file(tmp_path):
     assert bridge.messages["XAUUSD.e"][1] == "보냈습니다"
 
 
+def test_a_double_click_is_not_queued_twice_and_progress_stays_visible(tmp_path):
+    from goldlab.mt5_panel import queue_request
+
+    plan = {"side": "long", "price": None, "stop": None, "lots": 0.01, "note": None}
+    running = {"opinion_id": "a", "symbol": "GC=F", "status": "running", "created_at": NOW - timedelta(minutes=1), "cost_usd": 0,
+               "request_json": {"plan": plan}, "result_json": {"stage": "critic"}}
+    queued = {**running, "opinion_id": "b", "status": "queued", "created_at": NOW, "result_json": {}}
+
+    class Busy(FakeRepo):
+        def goldlab_opinion_list(self, limit=10, status=None, since=None):
+            return [queued, running]
+
+    repo = Busy()
+    assert queue_request(repo, {"symbol": "GC=F", "interval": "1m", "plan": plan}) == (None, "같은 요청이 이미 진행 중입니다")
+    assert repo.created == []
+    (tmp_path / "chart_XAUUSD.e.txt").write_text("broker\tXAUUSD.e\r\nperiod\tM1\r\n", encoding="utf-8")
+    bridge = Bridge(repo, tmp_path)
+    bridge._slow = lambda broker, interval, now: []
+    bridge.write_panels(NOW)
+    op = [l for l in (tmp_path / "panel_XAUUSD.e.txt").read_text(encoding="utf-8").splitlines() if l.startswith("op\t")][0].split("\t")
+    assert op[1:3] == ["running", "반론 2/4"] and op[3].endswith("뒤에 1건 대기")
+
+
 def test_panel_file_is_written_for_an_open_chart(tmp_path):
     (tmp_path / "chart_XAUUSD.e.txt").write_text("broker\tXAUUSD.e\r\nperiod\tM15\r\n", encoding="utf-8")
     bridge = Bridge(FakeRepo(), tmp_path)

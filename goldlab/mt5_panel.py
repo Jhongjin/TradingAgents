@@ -107,6 +107,8 @@ def queue_request(repo: Any, request: Mapping[str, Any]) -> tuple[str | None, st
     if spent >= cap:
         return None, f"오늘 예산 {cap:.2f}달러를 다 썼습니다"
     busy = [r for r in repo.goldlab_opinion_list(limit=10) if r["status"] in ("queued", "running")]
+    if any(r["symbol"] == request["symbol"] and (r.get("request_json") or {}).get("plan") == request["plan"] for r in busy):
+        return None, "같은 요청이 이미 진행 중입니다"          # a double click must not pay twice
     if len(busy) >= 2:
         return None, "이미 처리 중인 요청이 있습니다"
     row = repo.goldlab_opinion_create(new_id(), request["symbol"], dict(request))
@@ -260,7 +262,15 @@ class Bridge:
                 lines += self._slow(broker, interval, now)
             except Exception as exc:                # the plan check status still goes out
                 lines.append(["error", f"차트 정보를 못 읽었습니다: {exc.__class__.__name__}"])
-            lines += opinion_lines(next((r for r in recent if r["symbol"] == symbol), None), now)
+            mine = [r for r in recent if r["symbol"] == symbol]
+            # the one being answered first: a newer queued row must not hide its progress
+            pick = next((r for r in mine if r["status"] == "running"), None) or next((r for r in mine if r["status"] == "queued"), None) \
+                or next((r for r in mine if r["status"] != "expired"), None)
+            shown = opinion_lines(pick, now)
+            waiting = sum(1 for r in mine if r["status"] == "queued" and r is not pick)
+            if shown and shown[0][0] == "op" and waiting:
+                shown[0][3] = f"{shown[0][3]} · 뒤에 {waiting}건 대기"
+            lines += shown
             said = self.messages.get(broker)
             if said and time.monotonic() - said[0] < 60:
                 lines.append(["msg", said[1]])
