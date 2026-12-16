@@ -121,6 +121,25 @@ def snapshot_mt5_command(
     console.print(f"계좌 {snap['server']} 저장({key}): 잔고 {m.get('balance', 0):,.2f} · 평가 {m.get('equity', 0):,.2f} · 열린 포지션 {len(snap['positions'])}개")
 
 
+@journal_app.command("live-mt5")
+def live_mt5_command(
+    db: bool = typer.Option(False, "--db", help="Store in the database (needs DATABASE_URL)."),
+    every: float = typer.Option(3.0, "--every", min=1.0, max=60.0, help="Seconds between reads."),
+    heartbeat: str = typer.Option("", "--heartbeat", help="File touched after every read, for the supervisor."),
+) -> None:
+    """Forever: the gold and Nasdaq live price and one-minute bars, for the chart's newest candle. Read-only."""
+
+    if not terminal_running():
+        console.print("MT5 터미널이 꺼져 있어 건너뜁니다")
+        return
+    from .mt5_live import run
+
+    repo = open_repo(db)
+    if repo is None:
+        raise typer.BadParameter("live-mt5 needs the database (--db)")
+    run(repo, every=every, heartbeat=heartbeat or None)
+
+
 @journal_app.command("pattern-review")
 def pattern_review_command(
     db: bool = typer.Option(False, "--db", help="Read and store in the database (needs DATABASE_URL)."),

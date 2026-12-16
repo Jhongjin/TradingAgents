@@ -1064,6 +1064,13 @@ function liveText() {
   if (!f) { chip.textContent = '불러오는 중'; return; }
   if (!DATA.data_url) { chip.textContent = '정지 화면 · ' + f.generated_label; return; }
   if (ST.lastError) { chip.classList.add('err'); chip.textContent = '갱신 실패 · ' + ST.lastError; return; }
+  chip.title = '';
+  if (liveOn() && LIVE.basis != null) {
+    chip.classList.add('on');
+    chip.textContent = '실시간 · ' + LIVE.label + ' 기준';
+    chip.title = '선물 가격으로 환산: ' + (LIVE.basis >= 0 ? '+' : '') + fmt(LIVE.basis) + ' (최근 ' + LIVE.basisN + '분의 가격 차이 중앙값). 선물 시세 자체는 무료 제공처라 약 10분 늦게 들어옵니다.';
+    return;
+  }
   const delay = f.delay_seconds, bucket = f.bucket_seconds || 60;
   if (delay != null && delay > Math.max(bucket * 4, 1800)) {
     const last = f.bars[f.bars.length - 1];
@@ -1075,6 +1082,7 @@ function liveText() {
   chip.textContent = (ago == null ? '연결 중' : '갱신 ' + ago + '초 전') + behind;
 }
 setInterval(liveText, 1000);
+setInterval(() => { liveTick(); }, 3000);   // LIVE_EVERY, declared further down
 
 function received() { ST.lastUpdate = Date.now(); ST.lastError = null; }
 function failed(error) { ST.lastError = (error && error.message) || String(error); liveText(); console.warn('goldlab refresh failed', error); }
@@ -1117,7 +1125,7 @@ async function load() {
     received();
   } else if (DATA.data_url && !ST.lastUpdate) { ST.lastUpdate = Date.now(); }   // an inlined frame is as fresh as the page
   ST.frame = frame; veil(null); renderAll();
-  try { if (!chart) await chartReady; applyFrame(frame, 'reset'); }
+  try { if (!chart) await chartReady; applyFrame(frame, 'reset'); mergeLive(); }
   catch (error) { veil('error', '차트를 그리지 못했습니다 (' + ((error && error.message) || error) + ')'); console.warn(error); return; }
   if (J.state === 'ready' && !J.busy) loadJournal().catch(() => {});   // the entries of the bars now on screen
   schedule();
@@ -1129,7 +1137,7 @@ async function refreshFrame() {
   const fresh = await fetchFrame(interval);
   if (symbol !== ST.symbol || interval !== ST.interval || !fresh || !fresh.bars || !fresh.bars.length) return;
   ST.cache[key(symbol, interval)] = fresh; ST.frame = fresh; received();
-  applyFrame(fresh, 'refresh'); renderAll();
+  applyFrame(fresh, 'refresh'); renderAll(); mergeLive();
 }
 
 // Move the last candle with the newest quote; a bar in a newer bucket means a
@@ -1161,7 +1169,100 @@ async function refreshQuote() {
       maSeries[period].update({ time: t, value: values[values.length - 1] });
     }
   }
-  renderHeader(); renderKpis(); liveText();
+  renderHeader(); renderKpis(); mergeLive(); liveText();
+}
+
+// ---------- live price: the MT5 terminal on the operator's machine, else Binance's gold index ----------
+// Neither quotes the futures: both are shifted by the median gap over the minutes
+// both feeds have (the free futures feed is about ten minutes late), so one candle
+// never mixes two price levels. No gap measured, no live price: the chart stays on
+// the delayed feed and says so.
+const LIVE = { src: null, label: '', m1: [], basis: null, basisN: 0, basisAt: 0, basisKey: '', at: 0, busy: false, binanceOff: 0 };
+const LIVE_EVERY = 3000, LIVE_STALE = 20000, BASIS_EVERY = 60000;
+const median = (xs) => { const v = xs.slice().sort((a, b) => a - b), n = v.length; return n ? (n % 2 ? v[(n - 1) / 2] : (v[n / 2 - 1] + v[n / 2]) / 2) : null; };
+const liveOn = () => !!LIVE.src && Date.now() - LIVE.at < LIVE_STALE;
+
+async function liveMt5(symbol) {
+  if (!jToken()) return null;
+  const r = await fetch('/api/admin/lab/gold/live?symbol=' + encodeURIComponent(symbol), { cache: 'no-store', headers: { 'X-TradingAgents-Worker-Token': jToken() } });
+  if (!r.ok) return null;
+  const d = await r.json();
+  if (!d || !d.fresh || !d.m1 || !d.m1.length) return null;
+  return { src: 'mt5', label: 'MT5 ' + (d.broker_symbol || ''), m1: d.m1 };
+}
+async function liveBinance(symbol) {
+  if (symbol !== 'GC=F' || Date.now() < LIVE.binanceOff) return null;
+  const base = 'https://fapi.binance.com/fapi/v1/';
+  try {
+    const [k, p] = await Promise.all([
+      fetch(base + 'indexPriceKlines?pair=XAUUSDT&interval=1m&limit=40', { cache: 'no-store' }).then((r) => r.json()),
+      fetch(base + 'premiumIndex?symbol=XAUUSDT', { cache: 'no-store' }).then((r) => r.json()),
+    ]);
+    const price = p && +p.indexPrice;
+    if (!Array.isArray(k) || !k.length || !price) throw new Error('no index');
+    const m1 = k.map((x) => [Math.floor(x[0] / 1000), +x[1], +x[2], +x[3], +x[4]]);
+    const now = m1[m1.length - 1];
+    now[4] = price; now[2] = Math.max(now[2], price); now[3] = Math.min(now[3], price);
+    return { src: 'binance', label: '바이낸스 금 기준가', m1 };
+  } catch (e) { LIVE.binanceOff = Date.now() + 300000; return null; }   // blocked or down: ask again in five minutes
+}
+async function liveBasis(symbol, got) {
+  const k = symbol + '|' + got.src;
+  if (LIVE.basisKey === k && LIVE.basis != null && Date.now() - LIVE.basisAt < BASIS_EVERY) return LIVE.basis;
+  const q = await getJson(apiUrl('/quote', '1m', '&last=45'));
+  const fut = new Map(); (q.bars || []).slice(0, -1).forEach((b) => fut.set(b[5], b[4]));   // the newest futures minute is still forming
+  const gaps = []; got.m1.slice(0, -1).forEach((b) => { if (fut.has(b[0])) gaps.push(fut.get(b[0]) - b[4]); });
+  const gap = gaps.length >= 5 ? median(gaps) : null;
+  const ref = got.m1[got.m1.length - 1][4];
+  LIVE.basis = gap != null && Math.abs(gap) < ref * 0.03 ? gap : null;   // a larger gap is a wrong pairing, not a basis
+  LIVE.basisN = gaps.length; LIVE.basisAt = Date.now(); LIVE.basisKey = k;
+  return LIVE.basis;
+}
+
+const barLabel = (epoch) => new Date((epoch + KST_SHIFT) * 1000).toISOString().slice(5, 16).replace('T', ' ');
+// Fold the live minutes into the newest candles. Highs and lows only widen, so
+// minutes the futures feed already counted change nothing; the close is the live one.
+function mergeLive() {
+  const f = ST.frame;
+  if (!liveOn() || LIVE.basis == null || !f || !f.bars.length || !chart) return;
+  const bucket = f.bucket_seconds || 60, intraday = !isDaily() && bucket <= 3600, shift = LIVE.basis;
+  const from = f.bars.length - 1;
+  for (const m of LIVE.m1) {
+    const cur = f.bars[f.bars.length - 1];
+    if (m[0] < cur[5]) continue;
+    const o = m[1] + shift, h = m[2] + shift, l = m[3] + shift, c = m[4] + shift;
+    const b = intraday ? Math.floor(m[0] / bucket) * bucket : cur[5];
+    if (b <= cur[5]) { cur[2] = Math.max(cur[2], h); cur[3] = Math.min(cur[3], l); cur[4] = c; }
+    else {
+      f.bars.push([barLabel(b), o, h, l, c, b, 0]);
+      for (const values of Object.values(f.ma || {})) if (values.length === f.bars.length - 1) values.push(null);
+      times.push(b + KST_SHIFT); timeToIndex.set(b + KST_SHIFT, times.length - 1);
+    }
+  }
+  for (let i = from; i < f.bars.length; i++) {
+    const b = f.bars[i];
+    candle.update({ time: times[i], open: b[1], high: b[2], low: b[3], close: b[4] });
+  }
+  renderHeader(); renderKpis();
+}
+
+async function liveTick() {
+  if (LIVE.busy || !ST.frame || !DATA.data_url) return;
+  LIVE.busy = true;
+  const symbol = ST.symbol;
+  try {
+    let got = null;
+    try { got = await liveMt5(symbol); } catch (e) { got = null; }
+    if (!got) got = await liveBinance(symbol);
+    if (symbol !== ST.symbol) return;
+    if (!got) { if (Date.now() - LIVE.at > LIVE_STALE) LIVE.src = null; return; }
+    const basis = await liveBasis(symbol, got);
+    if (symbol !== ST.symbol) return;
+    if (basis == null) { LIVE.src = null; return; }
+    Object.assign(LIVE, { src: got.src, label: got.label, m1: got.m1, at: Date.now() });
+    mergeLive();
+  } catch (e) { console.warn('goldlab live failed', e); }
+  finally { LIVE.busy = false; liveText(); }
 }
 
 let timer = null, quoteTimer = null;

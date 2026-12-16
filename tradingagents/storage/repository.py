@@ -1477,12 +1477,13 @@ class StorageRepository:
         return {**dict(row[0] or {}), "account_key": account_key, "updated_at": row[1]} if row else None
 
     def goldlab_account_list(self) -> list[dict[str, Any]]:
-        """Every stored account, most recently updated first (not the large ``<key>.ops`` rows)."""
+        """Every stored account, most recently updated first (not the large ``<key>.ops`` rows, nor the ``live.*`` price rows)."""
 
         with self.engine.begin() as conn:
             rows = conn.execute(
                 select(goldlab_accounts.c.account_key, goldlab_accounts.c.payload_json, goldlab_accounts.c.updated_at)
                 .where(goldlab_accounts.c.account_key.not_like("%.ops"))
+                .where(goldlab_accounts.c.account_key.not_like("live.%"))
                 .order_by(desc(goldlab_accounts.c.updated_at))
             ).all()
         return [{**dict(payload or {}), "account_key": key, "updated_at": at} for key, payload, at in rows]

@@ -1571,6 +1571,7 @@ def create_app(
     def gold_chart_quote(
         interval: Annotated[str, Query(max_length=8)] = "1h",
         symbol: Annotated[str, Query(max_length=8)] = "GC=F",
+        last: Annotated[int, Query(ge=1, le=60)] = 3,
     ) -> Response:
         """The newest candles only, asked for every few seconds to move the last bar."""
 
@@ -1583,7 +1584,7 @@ def create_app(
         if interval not in INTERVAL_MAX_DAYS:
             raise HTTPException(status_code=400, detail="unsupported interval")
         try:
-            quote = build_gold_quote(symbol=symbol, interval=interval)
+            quote = build_gold_quote(symbol=symbol, interval=interval, last=last)
         except Exception as exc:
             raise HTTPException(status_code=503, detail=f"quote source unavailable: {exc.__class__.__name__}") from exc
         return Response(
@@ -1717,6 +1718,25 @@ def create_app(
             }
 
         payload = _journal_call(build)
+        return Response(
+            json.dumps(payload, ensure_ascii=False, default=str),
+            media_type="application/json",
+            headers={"X-Robots-Tag": "noindex, nofollow", "Cache-Control": "private, no-store"},
+        )
+
+    @app.get("/api/admin/lab/gold/live", include_in_schema=False)
+    def gold_live_price(
+        request: Request,
+        symbol: Annotated[str, Query(max_length=8)] = "GC=F",
+        x_tradingagents_worker_token: Annotated[str | None, Header(alias="X-TradingAgents-Worker-Token")] = None,
+    ) -> Response:
+        """The MT5 terminal's live price and one-minute bars (broker's own level; the page shifts them to the futures)."""
+
+        _require_operator(request, x_tradingagents_worker_token)
+        repo = _journal_repo(request)
+        from goldlab.mt5_live import LIVE_KEY, live_view
+
+        payload = _journal_call(lambda: live_view(repo.goldlab_account_get(LIVE_KEY), symbol))
         return Response(
             json.dumps(payload, ensure_ascii=False, default=str),
             media_type="application/json",
