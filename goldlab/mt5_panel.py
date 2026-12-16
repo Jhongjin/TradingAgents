@@ -125,7 +125,9 @@ def chart_lines(frame: Mapping[str, Any], basis: float) -> list[list[Any]]:
         if f.get("trigger") is None:
             continue
         rec = f"표본 {f['samples']}" if f.get("samples") else "측정 없음"
-        out.append(["level", round(float(f["trigger"]) - basis, 2), f.get("direction") or "", f"{f.get('label')} · {f.get('trigger_label') or '확인'} ({rec})"])
+        label, tl = str(f.get("label") or "확인"), str(f.get("trigger_label") or "")
+        name = label if not tl or tl in label else f"{label} {tl}"      # "박스 상단 돌파 · 박스 상단 돌파" said once
+        out.append(["level", round(float(f["trigger"]) - basis, 2), f.get("direction") or "", name, rec])
     for h in (frame.get("hits") or [])[-6:]:
         i = h.get("index")
         if i is None or not 0 <= i < len(bars):

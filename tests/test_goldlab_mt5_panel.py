@@ -30,7 +30,7 @@ def test_chart_levels_come_down_to_broker_prices():
     frame = {"bars": bars, "forming": [{"label": "박스 하단 이탈", "trigger_label": "하단", "direction": "bearish", "trigger": 3704.4, "distance": -0.001, "samples": 0}],
              "hits": [{"index": 4, "direction": "bullish", "label": "인사이드 바"}]}
     lines = chart_lines(frame, 20.3)
-    assert lines[0][:3] == ["level", 3684.1, "bearish"]
+    assert lines[0] == ["level", 3684.1, "bearish", "박스 하단 이탈", "측정 없음"]
     assert lines[1][0] == "hit" and lines[1][2] == 3677.7                     # under the bar's low, in broker prices
     assert lines[1][1] - bars[4][5] in (7200, 10800)                          # the broker's clock is EET
 
