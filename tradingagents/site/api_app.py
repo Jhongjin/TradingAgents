@@ -157,6 +157,18 @@ class GoldStudyBody(BaseModel):
     study: dict = Field(default_factory=dict)
 
 
+class GoldOpinionBody(BaseModel):
+    """A trade plan to be checked by the three-model review ("의견 받기")."""
+
+    symbol: str = Field(max_length=8)
+    interval: str = Field(default="15m", max_length=8)
+    side: str = Field(max_length=8)
+    price: float | None = Field(default=None, gt=0)
+    stop: float | None = Field(default=None, gt=0)
+    lots: float | None = Field(default=None, gt=0, le=100)
+    note: str | None = Field(default=None, max_length=300)
+
+
 class GoldJournalBody(BaseModel):
     """One call the operator made. Every field optional so an edit can send only what changed."""
 
@@ -1685,37 +1697,14 @@ def create_app(
 
         _require_operator(request, x_tradingagents_worker_token)
         repo = _journal_repo(request)
-        from goldlab.journal import LAB_SYMBOLS, merged_bars
-        from goldlab.my_baskets import daily_ranges, day_range_before, live_state
+        from goldlab.journal import LAB_SYMBOLS
+        from goldlab.my_baskets import pattern_panel
 
         if symbol not in LAB_SYMBOLS:
             raise HTTPException(status_code=400, detail="unsupported symbol")
 
         def build() -> dict:
-            accounts = repo.goldlab_account_list()
-            if not accounts:
-                return {"status": "empty"}
-            # the account the terminal is logged into now = the newest snapshot
-            active = max(accounts, key=lambda a: str(a.get("read_at") or ""))
-            now = datetime.now(timezone.utc)
-            bars = merged_bars(repo, symbol, now - timedelta(days=40), with_fresh=False)
-            live = live_state(active, symbol, day_range_before(daily_ranges(bars), now.timestamp()))
-            recent = repo.goldlab_journal_list(symbol, since=now - timedelta(hours=30), limit=300)
-            stopouts = [e["exit_ts"] for e in recent if (e.get("broker") or {}).get("server") == active.get("server")
-                        and (e.get("broker") or {}).get("exit_kind") == "stopout" and e.get("exit_ts")]
-            if stopouts:
-                live["last_stopout_at"] = max(str(s) for s in stopouts)
-            with_review = [a for a in accounts if (a.get("review") or {}).get("baskets")]
-            own = active if (active.get("review") or {}).get("baskets") else None
-            review_acct = own or (max(with_review, key=lambda a: a["review"]["baskets"]) if with_review else None)
-            return {
-                "status": "ok",
-                "account": {"server": active.get("server"), "mode": active.get("mode"), "read_at": active.get("read_at")},
-                "live": live,
-                "review": (review_acct or {}).get("review"),
-                "review_server": (review_acct or {}).get("server"),
-                "review_is_other_account": bool(review_acct) and review_acct is not active,
-            }
+            return {k: v for k, v in pattern_panel(repo, symbol).items() if not k.startswith("_")}   # _snapshot stays server-side
 
         payload = _journal_call(build)
         return Response(
@@ -1742,6 +1731,85 @@ def create_app(
             media_type="application/json",
             headers={"X-Robots-Tag": "noindex, nofollow", "Cache-Control": "private, no-store"},
         )
+
+    def _opinion_view(row: dict, *, full: bool) -> dict:
+        out = {k: row.get(k) for k in ("opinion_id", "status", "symbol", "request_json", "cost_usd", "created_at", "updated_at")}
+        for k in ("created_at", "updated_at"):
+            if hasattr(out[k], "isoformat"):
+                out[k] = out[k].isoformat()
+        result = row.get("result_json") or {}
+        out["result"] = result if full else {k: result.get(k) for k in ("stage", "error") if result.get(k)}
+        return out
+
+    @app.post("/api/admin/lab/gold/opinion", include_in_schema=False)
+    def gold_opinion_create(
+        body: GoldOpinionBody,
+        request: Request,
+        x_tradingagents_worker_token: Annotated[str | None, Header(alias="X-TradingAgents-Worker-Token")] = None,
+    ) -> Response:
+        """Queue a plan for the operator's machine to review. Refused once today's budget is used."""
+
+        _require_operator(request, x_tradingagents_worker_token)
+        repo = _journal_repo(request)
+        from goldlab.journal import LAB_SYMBOLS
+        from goldlab.opinion import daily_cap, day_start, new_id
+
+        from .gold_page import DEFAULT_INTERVALS
+
+        if body.symbol not in LAB_SYMBOLS or body.interval not in DEFAULT_INTERVALS or body.side not in ("long", "short"):
+            raise HTTPException(status_code=400, detail="unsupported symbol, interval or side")
+
+        def create() -> dict:
+            cap, spent = daily_cap(), repo.goldlab_opinion_spent(day_start())
+            if spent >= cap:
+                raise HTTPException(status_code=429, detail=f"오늘 예산 {cap:.2f}달러를 다 썼습니다")
+            busy = [r for r in repo.goldlab_opinion_list(limit=10) if r["status"] in ("queued", "running")]
+            if len(busy) >= 2:
+                raise HTTPException(status_code=429, detail="이미 처리 중인 요청이 있습니다")
+            plan = {"side": body.side, "price": body.price, "stop": body.stop, "lots": body.lots, "note": (body.note or "").strip() or None}
+            row = repo.goldlab_opinion_create(new_id(), body.symbol, {"symbol": body.symbol, "interval": body.interval, "plan": plan})
+            return _opinion_view(row, full=False)
+
+        payload = _journal_call(create)
+        return Response(json.dumps({"opinion": payload}, ensure_ascii=False, default=str), media_type="application/json",
+                        headers={"X-Robots-Tag": "noindex, nofollow", "Cache-Control": "private, no-store"})
+
+    @app.get("/api/admin/lab/gold/opinion/{opinion_id}", include_in_schema=False)
+    def gold_opinion_get(
+        opinion_id: str,
+        request: Request,
+        x_tradingagents_worker_token: Annotated[str | None, Header(alias="X-TradingAgents-Worker-Token")] = None,
+    ) -> Response:
+        _require_operator(request, x_tradingagents_worker_token)
+        repo = _journal_repo(request)
+        row = _journal_call(lambda: repo.goldlab_opinion_get(opinion_id[:36]))
+        if not row:
+            raise HTTPException(status_code=404, detail="no such opinion")
+        return Response(json.dumps({"opinion": _opinion_view(row, full=True)}, ensure_ascii=False, default=str), media_type="application/json",
+                        headers={"X-Robots-Tag": "noindex, nofollow", "Cache-Control": "private, no-store"})
+
+    @app.get("/api/admin/lab/gold/opinions", include_in_schema=False)
+    def gold_opinion_list(
+        request: Request,
+        x_tradingagents_worker_token: Annotated[str | None, Header(alias="X-TradingAgents-Worker-Token")] = None,
+    ) -> Response:
+        """The latest requests, today's spend against the cap, and whether the answering machine is listening."""
+
+        _require_operator(request, x_tradingagents_worker_token)
+        repo = _journal_repo(request)
+        from goldlab.opinion import WORKER_KEY, daily_cap, day_start
+
+        def build() -> dict:
+            beat = repo.goldlab_account_get(WORKER_KEY) or {}
+            age = None
+            if beat.get("read_at"):
+                age = round((datetime.now(timezone.utc) - datetime.fromisoformat(str(beat["read_at"]))).total_seconds())
+            return {"items": [_opinion_view(r, full=False) for r in repo.goldlab_opinion_list(limit=6)],
+                    "spent_today": round(repo.goldlab_opinion_spent(day_start()), 4), "cap": daily_cap(), "worker_age_seconds": age}
+
+        payload = _journal_call(build)
+        return Response(json.dumps(payload, ensure_ascii=False, default=str), media_type="application/json",
+                        headers={"X-Robots-Tag": "noindex, nofollow", "Cache-Control": "private, no-store"})
 
     @app.post("/api/admin/lab/gold/journal", include_in_schema=False)
     def gold_journal_create(

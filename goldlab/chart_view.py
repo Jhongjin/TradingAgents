@@ -189,6 +189,16 @@ tr.pon-amber td { background:var(--pat-amber-bg); } tr.pon-red td { background:v
 .jrn .tagchip { display:inline-block; padding:1px 7px; margin:0 3px 3px 0; border-radius:999px; background:var(--soft); font-size:10.5px; font-weight:600; color:var(--muted); }
 .jrn tr.jd .tagchip { background:var(--card); }
 .jrn .res.win { color:var(--up); font-weight:700; } .jrn .res.loss { color:var(--down); font-weight:700; }
+#ocard .oform { display:flex; flex-wrap:wrap; gap:6px 8px; align-items:center; }
+#ocard .oform label { display:flex; flex-direction:column; gap:2px; font-size:11px; color:var(--muted); }
+#ocard .oform input { width:96px; } #ocard .oform label.wide { flex:1 1 100%; } #ocard .oform label.wide input { width:100%; }
+#ocard .ostat { font-size:12px; margin-top:8px; min-height:16px; line-height:1.5; } #ocard .ostat.err { color:var(--pat-red); }
+#ocard .osec { margin-top:10px; } #ocard .osec h4 { margin:0 0 4px; font-size:12px; color:var(--muted); font-weight:700; }
+#ocard .osec ul { margin:0; padding-left:16px; font-size:12.5px; line-height:1.6; } #ocard .osec li { margin-bottom:3px; }
+#ocard .eids { font-size:10px; color:var(--muted); margin-left:4px; white-space:nowrap; }
+#ocard .owarn { padding:8px 10px; border-radius:8px; background:var(--pat-red-bg); border:1px solid var(--pat-red); }
+#ocard .owarn h4 { color:var(--pat-red); } #ocard .owarn.amber { background:var(--pat-amber-bg); border-color:var(--pat-amber); } #ocard .owarn.amber h4 { color:var(--pat-amber); }
+#ocard .ofoot { margin-top:10px; font-size:11px; color:var(--muted); line-height:1.5; }
 .jrn .lock { display:flex; gap:8px; flex-wrap:wrap; align-items:center; justify-content:center; }
 """
 
@@ -678,6 +688,7 @@ async function loadJournal() {
     J.entries = data.entries || []; J.stats = data.stats; if (data.tags) J.tags = data.tags;
     jSetState('ready'); renderJournal(); renderJournalPrefill(); drawJournal();
     loadPattern().catch(() => {});
+    if (!O.timer) loadOpinions().catch(() => {});
   } catch (error) {
     if (error.status === 401 || error.status === 403) { pClear(); jSetState('lock', '접근 코드가 맞지 않습니다'); return; }
     if (error.status === 503) { jSetState('lock', '저장소가 아직 준비되지 않았습니다: ' + error.message); return; }
@@ -1021,6 +1032,109 @@ function renderPattern() {
   $('pbody').innerHTML = h;
 }
 
+// ---------- plan check ("의견 받기"): queued here, answered by the operator's machine ----------
+const O = { side: 'long', id: null, timer: null, data: null, shown: null };
+const O_STAGE = { analyst_draft: '분석 초안 작성 중 (1/4)', critic: '반론 작성 중 (2/4)', verifier: '검증 중 (3/4)', analyst_final: '최종 정리 중 (4/4)' };
+const O_SEC = [['summary', '요약'], ['for', '계획을 받치는 근거'], ['against', '계획에 반하는 근거'], ['invalidation', '틀렸다고 볼 조건'], ['dissent', '남은 반론']];
+async function ofetch(method, path, body) {
+  const response = await fetch('/api/admin/lab/gold/' + path, {
+    method, cache: 'no-store',
+    headers: Object.assign({ 'X-TradingAgents-Worker-Token': jToken() }, body ? { 'Content-Type': 'application/json' } : {}),
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  let data = null; try { data = await response.json(); } catch (e) { data = null; }
+  if (!response.ok) { const err = new Error((data && data.detail) || ('HTTP ' + response.status)); err.status = response.status; throw err; }
+  return data;
+}
+function oStat(text, err) { const el = $('ostat'); el.textContent = text; el.classList.toggle('err', !!err); }
+function oSub(d) {
+  if (!d) return;
+  const away = d.worker_age_seconds == null || d.worker_age_seconds > 120;
+  $('osub').textContent = '오늘 $' + (d.spent_today || 0).toFixed(2) + ' / $' + (d.cap || 0).toFixed(0) + (away ? ' · 처리 컴퓨터 꺼짐' : '');
+  $('ogo').disabled = (d.spent_today || 0) >= (d.cap || 0) || !!O.timer;
+}
+async function loadOpinions() {
+  if (!jToken() || !$('ocard')) return;
+  try {
+    const d = await ofetch('GET', 'opinions');
+    $('ocard').hidden = false; O.data = d; oSub(d);
+    const mine = (d.items || []).find((x) => x.symbol === ST.symbol);
+    if (!mine || O.timer) return;
+    if (mine.status === 'queued' || mine.status === 'running') { O.id = mine.opinion_id; oPoll(); }
+    else if (mine.status === 'done' && O.shown !== mine.opinion_id && Date.now() - new Date(mine.created_at).getTime() < 3 * 3600 * 1000) { O.id = mine.opinion_id; oPoll(); }
+  } catch (e) {
+    if (e.status === 401 || e.status === 403) { $('ocard').hidden = true; return; }
+    $('ocard').hidden = false; oStat('불러오지 못했습니다: ' + e.message, true);
+  }
+}
+function oNum(id) { const v = ($(id).value || '').replace(/,/g, '').trim(); if (!v) return null; const n = Number(v); return isFinite(n) && n > 0 ? n : NaN; }
+async function oSubmit(ev) {
+  ev.preventDefault();
+  const price = oNum('oprice'), stop = oNum('ostop'), lots = oNum('olots');
+  if ([price, stop, lots].some((v) => Number.isNaN(v))) { oStat('가격·손절·랏은 숫자로 적어 주세요', true); return; }
+  $('ogo').disabled = true; oStat('보내는 중');
+  try {
+    const d = await ofetch('POST', 'opinion', { symbol: ST.symbol, interval: ST.interval, side: O.side, price, stop, lots, note: $('onote').value || null });
+    O.id = d.opinion.opinion_id; $('obody').innerHTML = ''; oPoll();
+  } catch (e) { oStat('보내지 못했습니다: ' + e.message, true); $('ogo').disabled = false; }
+}
+function oPoll() {
+  if (O.timer) clearInterval(O.timer);
+  const tick = async () => {
+    try {
+      const d = await ofetch('GET', 'opinion/' + encodeURIComponent(O.id));
+      const o = d.opinion, r = o.result || {};
+      if (o.status === 'queued') oStat('대기 중: 처리 컴퓨터가 받기를 기다립니다');
+      else if (o.status === 'running') oStat(O_STAGE[r.stage] || '준비 중 (근거 묶음 만드는 중)');
+      else {
+        clearInterval(O.timer); O.timer = null; $('ogo').disabled = false;
+        if (o.status === 'done') { O.shown = o.opinion_id; renderOpinion(o); }
+        else oStat((o.status === 'expired' ? '취소됨: ' : '실패: ') + (r.error || (r.degraded || []).join(', ') || o.status), true);
+        loadOpinions().catch(() => {});
+      }
+    } catch (e) { oStat('확인하지 못했습니다: ' + e.message, true); }
+  };
+  O.timer = setInterval(tick, 4000); tick();
+}
+function oList(items) {
+  return '<ul>' + items.map((x) => '<li>' + esc(x.text) + (x.evidence && x.evidence.length ? '<span class="eids">' + esc(x.evidence.join(' ')) + '</span>' : '') + '</li>').join('') + '</ul>';
+}
+function renderOpinion(o) {
+  const r = o.result || {}, sec = r.sections || {}, plan = (o.request_json || {}).plan || {};
+  const side = plan.side === 'short' ? '숏' : '롱';
+  oStat(kstShort(o.created_at) + ' 요청 · ' + o.symbol + ' ' + side + ' ' + (plan.lots || 0.01) + '랏 · 현재가 ' + fmt(r.price) + (r.price_source === 'mt5' ? ' (MT5 실시간 환산)' : ' (지연 시세)'));
+  let html = '';
+  const lv = r.levels || {}, worst = [lv.now, lv.after].includes('red') || (lv.stopout_minutes != null && lv.stopout_minutes < 60) ? 'red' : [lv.now, lv.after].includes('amber') ? 'amber' : '';
+  const lvKo = { grey: '회색', amber: '주황', red: '빨강' };
+  if ((sec.my_pattern_warning || []).length || worst) {
+    html += '<div class="osec' + (worst ? ' owarn ' + worst : '') + '"><h4>' + (worst ? '내 패턴 경고 · 지금 ' + (lvKo[lv.now] || '회색') + ' → 계획 뒤 ' + (lvKo[lv.after] || '회색') : '내 계좌·내 패턴') + '</h4>'
+      + oList(sec.my_pattern_warning || []) + '</div>';
+  }
+  for (const [k, label] of O_SEC) if ((sec[k] || []).length) html += '<div class="osec"><h4>' + label + '</h4>' + oList(sec[k]) + '</div>';
+  const crit = r.critique || [], probs = r.problems || [], gone = r.removed || [];
+  html += '<details class="pdetail"><summary>반론 ' + crit.length + '개 · 검증 지적 ' + probs.length + '개 · 숫자 검사로 지운 문장 ' + gone.length + '개</summary>'
+    + (crit.length ? '<div class="osec"><h4>반론</h4>' + oList(crit) + '</div>' : '')
+    + (probs.length ? '<div class="osec"><h4>검증 지적 (최종본에 반영)</h4><ul>' + probs.map((p) => '<li>' + esc('[' + p.type + '] ' + p.text + (p.detail ? ' - ' + p.detail : '')) + '</li>').join('') + '</ul></div>' : '')
+    + (gone.length ? '<div class="osec"><h4>지운 문장</h4><ul>' + gone.map((g) => '<li>' + esc(g.text + ' (' + g.reason + ')') + '</li>').join('') + '</ul></div>' : '')
+    + '</details>';
+  html += '<details class="pdetail"><summary>근거 묶음 (E번호)</summary><ul class="muted" style="padding-left:16px;line-height:1.6">'
+    + (r.pack || []).map((e) => '<li>' + esc(e.id + ' ' + e.text) + '</li>').join('') + '</ul></details>';
+  const models = r.models || {};
+  html += '<div class="ofoot">' + esc(r.footer || '') + '<br>분석 ' + esc(models.analyst || '') + ' · 반론 ' + esc(models.critic || '') + ' · 검증 ' + esc(models.verifier || '')
+    + ' · 이번 비용 $' + Number(o.cost_usd || 0).toFixed(3) + ((r.degraded || []).length ? ' · ' + esc(r.degraded.join(', ')) : '') + '</div>';
+  $('obody').innerHTML = html;
+}
+function initOpinion() {
+  if (!$('ocard')) return;
+  document.querySelectorAll('[data-oside]').forEach((b) => b.addEventListener('click', () => {
+    O.side = b.dataset.oside;
+    document.querySelectorAll('[data-oside]').forEach((x) => x.classList.toggle('on', x.dataset.oside === O.side));
+  }));
+  $('oform').addEventListener('submit', oSubmit);
+  loadOpinions();
+  setInterval(() => { if (!O.timer) loadOpinions().catch(() => {}); }, 60000);
+}
+
 function initJournal() {
   if ($('pchip')) $('pchip').addEventListener('click', () => $('pcard').scrollIntoView({ behavior: 'smooth', block: 'start' }));
   renderTagChips();
@@ -1300,6 +1414,7 @@ function boot() {
   }));
   document.addEventListener('visibilitychange', () => { if (!document.hidden && DATA.data_url) refreshFrame().catch(failed); });
   if (DATA.data_url && $('jcard')) initJournal();
+  if (DATA.data_url && $('ocard')) initOpinion();
   load();
 }
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
@@ -1459,6 +1574,7 @@ def render_page(
   </div>
   <div class="col">
     <div class="card" id="pcard" hidden style="order:2"><h3><span>내 패턴</span><small id="psub">MT5 계좌 기준</small></h3><div id="pbody"></div></div>
+    <div class="card jrn" id="ocard" hidden style="order:2"><h3><span>계획 점검 · AI 의견</span><small id="osub"></small></h3><form id="oform" class="oform" autocomplete="off"><span class="seg side"><button type="button" data-oside="long" class="on long">롱</button><button type="button" data-oside="short" class="short">숏</button></span><label>가격<input id="oprice" inputmode="decimal" placeholder="지금 가격"></label><label>손절<input id="ostop" inputmode="decimal" placeholder="미정"></label><label>랏<input id="olots" inputmode="decimal" value="0.01"></label><label class="wide">이유 (선택)<input id="onote" maxlength="300" placeholder="왜 들어가려는지"></label><button type="submit" class="act" id="ogo">의견 받기</button></form><div id="ostat" class="ostat muted">들어가기 전에 계획을 적고 누르면, 차트와 내 계좌 기록으로 세 모델이 점검합니다. 1~2분 걸립니다.</div><div id="obody"></div></div>
     <div class="card" style="order:3"><h3><span>지금 판단</span><span id="cnt"></span></h3>
       <div class="verdict" id="verdict">-</div>
       <div class="bar"><b id="bu" style="background:var(--up);width:0"></b><span style="flex:1"></span><b id="bd" style="background:var(--down);width:0"></b></div>

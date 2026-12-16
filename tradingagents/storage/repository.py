@@ -44,6 +44,7 @@ from .tables import (
     goldlab_bars,
     goldlab_journal,
     goldlab_metadata,
+    goldlab_opinions,
     goldlab_signals,
     member_preferences,
     paper_account_snapshots,
@@ -1494,6 +1495,46 @@ class StorageRepository:
             hit = conn.execute(update(goldlab_accounts).where(goldlab_accounts.c.account_key == account_key).values(**values))
             if not hit.rowcount:
                 conn.execute(insert(goldlab_accounts).values(account_key=account_key, **values))
+
+    # ---- gold lab: "의견 받기" requests (the page queues, the operator's machine answers) ----
+    def goldlab_opinion_create(self, opinion_id: str, symbol: str, request: Mapping[str, Any]) -> dict[str, Any]:
+        now = datetime.now(timezone.utc)
+        with self.engine.begin() as conn:
+            conn.execute(insert(goldlab_opinions).values(opinion_id=opinion_id, symbol=symbol, request_json=dict(request), status="queued",
+                                                         cost_usd=0.0, created_at=now, updated_at=now))
+        return self.goldlab_opinion_get(opinion_id) or {}
+
+    def goldlab_opinion_get(self, opinion_id: str) -> dict[str, Any] | None:
+        with self.engine.begin() as conn:
+            row = conn.execute(select(goldlab_opinions).where(goldlab_opinions.c.opinion_id == opinion_id)).mappings().first()
+        return dict(row) if row else None
+
+    def goldlab_opinion_list(self, *, limit: int = 10, status: str | None = None, since: datetime | None = None) -> list[dict[str, Any]]:
+        query = select(goldlab_opinions)
+        if status:
+            query = query.where(goldlab_opinions.c.status == status)
+        if since is not None:
+            query = query.where(goldlab_opinions.c.created_at >= since)
+        query = query.order_by(goldlab_opinions.c.created_at if status == "queued" else desc(goldlab_opinions.c.created_at)).limit(limit)
+        with self.engine.begin() as conn:
+            return [dict(r) for r in conn.execute(query).mappings().all()]
+
+    def goldlab_opinion_claim(self, opinion_id: str) -> bool:
+        """Mark a queued request as taken; False when another worker took it first."""
+
+        with self.engine.begin() as conn:
+            hit = conn.execute(update(goldlab_opinions).where(goldlab_opinions.c.opinion_id == opinion_id, goldlab_opinions.c.status == "queued")
+                               .values(status="running", updated_at=datetime.now(timezone.utc)))
+        return bool(hit.rowcount)
+
+    def goldlab_opinion_save(self, opinion_id: str, **values: Any) -> None:
+        with self.engine.begin() as conn:
+            conn.execute(update(goldlab_opinions).where(goldlab_opinions.c.opinion_id == opinion_id).values(**values, updated_at=datetime.now(timezone.utc)))
+
+    def goldlab_opinion_spent(self, since: datetime) -> float:
+        with self.engine.begin() as conn:
+            value = conn.execute(select(func.coalesce(func.sum(goldlab_opinions.c.cost_usd), 0.0)).where(goldlab_opinions.c.created_at >= since)).scalar()
+        return float(value or 0.0)
 
     def get_member_preferences(self, user_id: str) -> dict[str, Any] | None:
         """Display preferences for one member, or None when never saved."""

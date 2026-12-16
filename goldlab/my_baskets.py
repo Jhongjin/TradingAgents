@@ -492,3 +492,42 @@ def day_range_before(ranges: tuple[list[str], list[float]] | None, t: float, n: 
     k = bisect.bisect_left(days, _day(t))
     prev = rng[max(0, k - n):k]
     return statistics.median(prev) if len(prev) >= 5 else None
+
+
+# --------------------------------------------------------------------------
+# the chart's "내 패턴" panel (also the evidence the "의견 받기" review reads)
+# --------------------------------------------------------------------------
+def pattern_panel(repo: Any, symbol: str, *, now: datetime | None = None) -> dict[str, Any]:
+    """The light for the open positions now, and how my past baskets ended per state."""
+
+    from datetime import timedelta
+
+    from .journal import merged_bars
+
+    accounts = repo.goldlab_account_list()
+    if not accounts:
+        return {"status": "empty"}
+    # the account the terminal is logged into now = the newest snapshot
+    active = max(accounts, key=lambda a: str(a.get("read_at") or ""))
+    now = now or datetime.now(timezone.utc)
+    bars = merged_bars(repo, symbol, now - timedelta(days=40), with_fresh=False)
+    day_range = day_range_before(daily_ranges(bars), now.timestamp())
+    live = live_state(active, symbol, day_range)
+    recent = repo.goldlab_journal_list(symbol, since=now - timedelta(hours=30), limit=300)
+    stopouts = [e["exit_ts"] for e in recent if (e.get("broker") or {}).get("server") == active.get("server")
+                and (e.get("broker") or {}).get("exit_kind") == "stopout" and e.get("exit_ts")]
+    if stopouts:
+        live["last_stopout_at"] = max(str(s) for s in stopouts)
+    with_review = [a for a in accounts if (a.get("review") or {}).get("baskets")]
+    own = active if (active.get("review") or {}).get("baskets") else None
+    review_acct = own or (max(with_review, key=lambda a: a["review"]["baskets"]) if with_review else None)
+    return {
+        "status": "ok",
+        "account": {"server": active.get("server"), "mode": active.get("mode"), "read_at": active.get("read_at")},
+        "live": live,
+        "review": (review_acct or {}).get("review"),
+        "review_server": (review_acct or {}).get("server"),
+        "review_is_other_account": bool(review_acct) and review_acct is not active,
+        "_snapshot": active,
+        "_day_range": day_range,
+    }

@@ -140,6 +140,25 @@ def live_mt5_command(
     run(repo, every=every, heartbeat=heartbeat or None)
 
 
+@journal_app.command("opinion-worker")
+def opinion_worker_command(
+    db: bool = typer.Option(False, "--db", help="Read and store in the database (needs DATABASE_URL)."),
+    once: bool = typer.Option(False, "--once", help="Answer what is queued now and stop."),
+    heartbeat: str = typer.Option("", "--heartbeat", help="File touched after every pass, for the supervisor."),
+) -> None:
+    """Answer the chart's "의견 받기" requests: evidence pack, three-model review, numeric guard. Paid model calls, capped per day."""
+
+    from .opinion import serve, work_once
+
+    repo = open_repo(db)
+    if repo is None:
+        raise typer.BadParameter("opinion-worker needs the database (--db)")
+    if once:
+        console.print(f"처리 {work_once(repo)}건")
+        return
+    serve(repo, heartbeat=heartbeat or None)
+
+
 @journal_app.command("pattern-review")
 def pattern_review_command(
     db: bool = typer.Option(False, "--db", help="Read and store in the database (needs DATABASE_URL)."),
