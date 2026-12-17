@@ -12,7 +12,7 @@
 //| (Terminal\Common\Files\goldlab) 파일로만 주고받는다.              |
 //+------------------------------------------------------------------+
 #property copyright   "Gold Lab"
-#property version     "1.10"
+#property version     "1.11"
 #property description "Gold Lab 보조 패널 · 주문 기능 없음"
 
 input int    PanelX     = 12;     // 패널 왼쪽 위치
@@ -47,6 +47,9 @@ uint   g_sentAt = 0;          // GetTickCount of the last send: one click, one r
 string g_local = "";         // a message from this panel (sent / failed), shown until the worker answers
 color  g_localClr = C_SUB;
 datetime g_localUntil = 0;
+bool   g_drag = false, g_wasDown = false, g_moved = false;   // the title bar drags the panel
+int    g_dx = 0, g_dy = 0;
+long   g_scroll = 1;
 
 int S(const int v) { return((int)MathRound(v * g_s)); }
 
@@ -54,6 +57,7 @@ int S(const int v) { return((int)MathRound(v * g_s)); }
 int OnInit()
   {
    g_s = MathMax(1.0, TerminalInfoInteger(TERMINAL_SCREEN_DPI) / 96.0);
+   ChartSetInteger(0, CHART_EVENT_MOUSE_MOVE, true);
    WriteChartInfo();
    Layout();
    ReadPanel();
@@ -82,13 +86,56 @@ void OnTimer()
 //+------------------------------------------------------------------+
 //| where the panel sits: below MT5's one-click trading box when it is on |
 //+------------------------------------------------------------------+
+int AutoY() { return(PanelY > 0 ? S(PanelY) : S(28) + (ChartGetInteger(0, CHART_SHOW_ONE_CLICK) ? S(80) : 0)); }
+string KeyX() { return("GLpanel_x_" + IntegerToString(ChartID())); }
+string KeyY() { return("GLpanel_y_" + IntegerToString(ChartID())); }
+
 void Layout()
   {
-   int y = PanelY > 0 ? S(PanelY) : S(28) + (ChartGetInteger(0, CHART_SHOW_ONE_CLICK) ? S(80) : 0);
-   g_x = S(PanelX);
-   g_y = y;
    g_w = S(MathMax(280, PanelWidth));
+   g_moved = GlobalVariableCheck(KeyX()) && GlobalVariableCheck(KeyY());   // where the user last dragged it on this chart
+   g_x = g_moved ? (int)GlobalVariableGet(KeyX()) : S(PanelX);
+   g_y = g_moved ? (int)GlobalVariableGet(KeyY()) : AutoY();
+   Clamp(g_x, g_y);
    BuildPanel();
+  }
+
+void Clamp(int &x, int &y)
+  {
+   int cw = (int)ChartGetInteger(0, CHART_WIDTH_IN_PIXELS), ch = (int)ChartGetInteger(0, CHART_HEIGHT_IN_PIXELS);
+   if(cw > 0) x = MathMax(0, MathMin(x, cw - S(80)));
+   if(ch > 0) y = MathMax(0, MathMin(y, ch - S(36)));
+  }
+
+bool IsPanelObject(const string n)
+  {
+   if(StringFind(n, PFX) != 0) return(false);
+   long t = ObjectGetInteger(0, n, OBJPROP_TYPE);
+   return(t == OBJ_LABEL || t == OBJ_BUTTON || t == OBJ_EDIT || t == OBJ_RECTANGLE_LABEL);
+  }
+
+// while dragging, slide what is there instead of rebuilding it
+void ShiftPanel(const int dx, const int dy)
+  {
+   for(int i = ObjectsTotal(0, 0, -1) - 1; i >= 0; i--)
+     {
+      string n = ObjectName(0, i, 0, -1);
+      if(!IsPanelObject(n)) continue;
+      ObjectSetInteger(0, n, OBJPROP_XDISTANCE, ObjectGetInteger(0, n, OBJPROP_XDISTANCE) + dx);
+      ObjectSetInteger(0, n, OBJPROP_YDISTANCE, ObjectGetInteger(0, n, OBJPROP_YDISTANCE) + dy);
+     }
+   g_planY += dy; g_dynY += dy; g_goY += dy;
+  }
+
+// folded: only the title bar shows; the rest is hidden, not deleted, so the lot and reason stay
+void ApplyFold()
+  {
+   for(int i = ObjectsTotal(0, 0, -1) - 1; i >= 0; i--)
+     {
+      string n = ObjectName(0, i, 0, -1);
+      if(!IsPanelObject(n) || n == PFX + "bg" || n == PFX + "title" || n == PFX + "fold") continue;
+      ObjectSetInteger(0, n, OBJPROP_TIMEFRAMES, g_folded ? OBJ_NO_PERIODS : OBJ_ALL_PERIODS);
+     }
   }
 
 //+------------------------------------------------------------------+
@@ -249,7 +296,8 @@ void BuildPanel()
    Rect(PFX + "bg", g_x, g_y, g_w, S(200), C'250,250,252', C'200,200,212');
    int x = g_x + S(10), y = g_y + S(8);
    Label(PFX + "title", x, y, "Gold Lab 계획 점검 · 주문 기능 없음", C_INK, 10, FONT_B);
-   Button(PFX + "fold", g_x + g_w - S(50), y - S(1), S(40), S(22), g_folded ? "펼침" : "접기", C'130,130,145', clrWhite, 8);
+   ObjectSetString(0, PFX + "title", OBJPROP_TOOLTIP, "제목 줄을 끌어서 패널을 옮길 수 있습니다");
+   Button(PFX + "fold", g_x + g_w - S(56), y - S(1), S(46), S(22), g_folded ? "펼치기" : "접기", C'130,130,145', clrWhite, 8);
    y += S(30);
    Button(PFX + "long",  x,          y, S(52), S(26), "롱", g_side == "long"  ? C_LONG  : C'205,205,212', g_side == "long"  ? clrWhite : C'60,60,60');
    Button(PFX + "short", x + S(56),  y, S(52), S(26), "숏", g_side == "short" ? C_SHORT : C'205,205,212', g_side == "short" ? clrWhite : C'60,60,60');
@@ -586,6 +634,18 @@ void ReadPanel()
    g_busy = status == "queued" || status == "running";
    GoButton();
 
+   if(g_folded)
+     {
+      // title bar only: say on it whether an answer is on its way or has come
+      string t = "Gold Lab · " + (g_busy ? "결과 기다리는 중" : (status == "done" ? "의견 도착 · 펼쳐서 보기" : "주문 기능 없음"));
+      ObjectSetString(0, PFX + "title", OBJPROP_TEXT, t);
+      ApplyFold();
+      Rect(PFX + "bg", g_x, g_y, g_w, S(36), C'250,250,252', C'200,200,212');
+      ChartRedraw();
+      return;
+     }
+   ObjectSetString(0, PFX + "title", OBJPROP_TEXT, "Gold Lab 계획 점검 · 주문 기능 없음");
+
    // ---- the part that varies, top to bottom ----
    g_rows = 0;
    int y = g_dynY;
@@ -626,7 +686,7 @@ void ReadPanel()
       ObjectDelete(0, PFX + "sep3");
 
    // 3. the answer
-   if(!g_folded && status == "done")
+   if(status == "done")
      {
       y += S(6);
       Rect(PFX + "sep2", g_x + S(10), y, g_w - S(20), 1, C'215,215,225', C'215,215,225');
@@ -664,6 +724,7 @@ void ReadPanel()
       ObjectDelete(0, PFX + "b" + IntegerToString(r));
      }
    Rect(PFX + "bg", g_x, g_y, g_w, y - g_y + S(8), C'250,250,252', C'200,200,212');
+   ApplyFold();
    ChartRedraw();
   }
 
@@ -694,9 +755,42 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       WriteChartInfo();
    else if(id == CHARTEVENT_CHART_CHANGE)
      {
-      // the one-click trading box was switched on or off (Alt+T): move out of its way
-      int want = PanelY > 0 ? S(PanelY) : S(28) + (ChartGetInteger(0, CHART_SHOW_ONE_CLICK) ? S(80) : 0);
-      if(want != g_y) { Layout(); ReadPanel(); }
+      // the one-click trading box was switched on or off (Alt+T): move out of its way,
+      // unless the user put the panel somewhere; a smaller window pulls it back inside
+      int x = g_x, y = g_moved ? g_y : AutoY();
+      Clamp(x, y);
+      if(x != g_x || y != g_y) { g_x = x; g_y = y; BuildPanel(); ReadPanel(); }
+     }
+   else if(id == CHARTEVENT_MOUSE_MOVE)
+     {
+      int mx = (int)lparam, my = (int)dparam;
+      bool down = ((int)StringToInteger(sparam) & 1) == 1;
+      if(!g_drag)
+        {
+         // a press that starts on the title bar (not on the fold button) picks the panel up
+         if(down && !g_wasDown && mx >= g_x && mx < g_x + g_w - S(60) && my >= g_y && my < g_y + S(32))
+           {
+            g_drag = true; g_dx = mx - g_x; g_dy = my - g_y;
+            g_scroll = ChartGetInteger(0, CHART_MOUSE_SCROLL);
+            ChartSetInteger(0, CHART_MOUSE_SCROLL, false);      // the chart stays put under the panel
+           }
+        }
+      else if(down)
+        {
+         int nx = mx - g_dx, ny = my - g_dy;
+         Clamp(nx, ny);
+         if(nx != g_x || ny != g_y) { ShiftPanel(nx - g_x, ny - g_y); g_x = nx; g_y = ny; ChartRedraw(); }
+        }
+      else
+        {
+         g_drag = false;
+         ChartSetInteger(0, CHART_MOUSE_SCROLL, g_scroll);
+         g_moved = true;
+         GlobalVariableSet(KeyX(), g_x);
+         GlobalVariableSet(KeyY(), g_y);
+         BuildPanel(); ReadPanel();
+        }
+      g_wasDown = down;
      }
   }
 //+------------------------------------------------------------------+
