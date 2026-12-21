@@ -45,6 +45,27 @@ KST = timezone(timedelta(hours=9))
 REPO = Path(__file__).resolve().parent.parent
 MAGIC = 20261221
 SYMBOL = os.getenv("GOLDLAB_DEMO_SYMBOL") or "XAUUSD"
+# one engine process per symbol (the supervisor loop starts them); each keeps its own trades
+# and wiki under its own data dir, and all of them share one cost ledger and so one daily cap
+INSTRUMENTS = {
+    "XAUUSD": {"name": "금(XAUUSD)", "spread": 0.30},
+    "NAS100": {"name": "나스닥100 지수 CFD(NAS100)", "spread": 0.90},
+    "BTCUSD": {"name": "비트코인 CFD(BTCUSD)", "spread": 11.3},
+}
+
+
+def instrument_name(symbol: str | None = None) -> str:
+    s = symbol or SYMBOL
+    return (INSTRUMENTS.get(s) or {}).get("name") or s
+
+
+def typical_spread(symbol: str | None = None) -> float:
+    """The spread the market study and shadow scoring charge, in price units."""
+
+    try:
+        return float(os.environ["GOLDLAB_DEMO_SPREAD"])
+    except (KeyError, ValueError):
+        return float((INSTRUMENTS.get(symbol or SYMBOL) or {}).get("spread") or 0.30)
 LOTS_HARD_MAX = 0.05
 MAX_TRADES_PER_DAY = 12
 MAX_LOSSES_PER_DAY = 6
@@ -318,16 +339,36 @@ def cap_for(spec: str) -> float:
     return promo_cap_usd() if is_promo(spec) else cap_usd()
 
 
+def costs_path() -> Path:
+    """One ledger for every symbol's engine, so the daily caps are caps on the whole demo trader."""
+
+    p = os.getenv("GOLDLAB_DEMO_COSTS")
+    return Path(p) if p else data_dir() / "costs.jsonl"
+
+
+def _costs() -> list[dict[str, Any]]:
+    p = costs_path()
+    if not p.exists():
+        return []
+    out = []
+    for line in p.read_text(encoding="utf-8").splitlines():
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            continue
+    return out
+
+
 def spent_today(promo: bool | None = None) -> float:
     """Today's model spend (KST). ``promo`` True/False keeps only promo-credit or other providers."""
 
     day = kst_day()
-    return round(sum(float(r.get("usd") or 0) for r in read_jsonl("costs.jsonl")
+    return round(sum(float(r.get("usd") or 0) for r in _costs()
                      if r.get("day") == day and (promo is None or is_promo(r.get("model")) == promo)), 6)
 
 
 def spent_total(promo: bool = True) -> float:
-    return round(sum(float(r.get("usd") or 0) for r in read_jsonl("costs.jsonl") if is_promo(r.get("model")) == promo), 4)
+    return round(sum(float(r.get("usd") or 0) for r in _costs() if is_promo(r.get("model")) == promo), 4)
 
 
 def default_chat(spec: str) -> Callable[[str, str], Any]:
@@ -356,7 +397,11 @@ def ask_json(role: str, spec: str, system: str, user: str, *, max_out: int, chat
         log(f"{role} 호출 실패: {exc.__class__.__name__}: {str(exc)[:200]}")
         return None
     usd = cost_of(model, reply.input_tokens, reply.output_tokens)
-    append_jsonl("costs.jsonl", {"at": now_iso(), "day": kst_day(), "role": role, "model": spec, "in": reply.input_tokens, "out": reply.output_tokens, "usd": usd})
+    p = costs_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with open(p, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"at": now_iso(), "day": kst_day(), "role": role, "model": spec, "symbol": SYMBOL,
+                             "in": reply.input_tokens, "out": reply.output_tokens, "usd": usd}, ensure_ascii=False) + "\n")
     parsed = parse_json(reply.text)
     if not isinstance(parsed, dict):
         log(f"{role}: JSON이 아닌 응답 ({reply.text[:120]!r})")
@@ -580,7 +625,7 @@ class Engine:
             record=json.dumps(record_by(closed, "setup"), ensure_ascii=False) or "{}",
             recent=json.dumps(recent, ensure_ascii=False),
             knowledge=kb.context(fired, state, closed))
-        answer = ask_json("decider", self.decider, DECIDE_SYSTEM, user, max_out=900, chat=self._chat(self.decider))
+        answer = ask_json("decider", self.decider, DECIDE_SYSTEM.replace("금(XAUUSD)", instrument_name()), user, max_out=900, chat=self._chat(self.decider))
         row = {"at": now_iso(), "day": kst_day(), "bar": state["bar_time_utc"], "triggers": fired, "price": state["close"], "answer": answer, "dry_run": self.dry_run}
         if not answer:
             append_jsonl("decisions.jsonl", {**row, "outcome": "no_answer"})
@@ -731,7 +776,7 @@ def write_report() -> Path:
     trades = load_trades()
     closed = [t for t in trades if t.get("result")]
     book = rulebook()
-    lines = ["# 모의계좌 AI 매매 기록", "",
+    lines = [f"# 모의계좌 AI 매매 기록 — {instrument_name()}", "",
              f"갱신 {datetime.now(KST).strftime('%Y-%m-%d %H:%M')} KST · 모의계좌 전용 · 오늘 모델 비용: Gemini ${spent_today(promo=False):.3f} / ${cap_usd():.2f} · Opus·OpenAI(프로모션) ${spent_today(promo=True):.3f} / ${promo_cap_usd():.2f} · 프로모션 누적 ${spent_total():.2f}", ""]
     open_ = [t for t in trades if t.get("status") == "open"]
     if open_:
@@ -759,6 +804,22 @@ def write_report() -> Path:
 # --------------------------------------------------------------------------
 # command line
 # --------------------------------------------------------------------------
+def single_instance(symbol: str | None = None) -> Any:
+    """A localhost port per symbol: a second ``run`` for the same symbol gets None. Killing only
+    the supervisor loop leaves its engines alive, and a new loop would start a twin."""
+
+    import socket
+    import zlib
+
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", 47830 + zlib.crc32((symbol or SYMBOL).encode()) % 150))
+    except OSError:
+        s.close()
+        return None
+    return s
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="goldlab.demo_trader", description="모의계좌 AI 매매 엔진")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -809,7 +870,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             m5 = _bars(mt5.copy_rates_from_pos(SYMBOL, mt5.TIMEFRAME_M5, 0, 301), eng.to_utc)[:-1]
             eng.consider(m5, mt5.symbol_info_tick(SYMBOL), triggers(m5) or ["수동 질문(트리거 없음)"], force=True)
             return 0
-        log(f"엔진 시작 ({'연습' if eng.dry_run else '모의 주문'}) · 판단 {eng.decider} · 복기 {eng.reviewer} · 하루 Gemini ${cap_usd():.2f} / 프로모션 ${promo_cap_usd():.2f} · {lots()}랏")
+        guard = single_instance()
+        if guard is None:
+            log(f"{SYMBOL} 엔진이 이미 돌고 있어 이 사본은 끝냄(같은 종목 두 엔진은 주문이 겹칠 수 있음)")
+            return 0
+        log(f"엔진 시작 ({'연습' if eng.dry_run else '모의 주문'}) · {SYMBOL} · 판단 {eng.decider} · 복기 {eng.reviewer} · 하루 Gemini ${cap_usd():.2f} / 프로모션 ${promo_cap_usd():.2f} · {lots()}랏")
         while True:
             started = time.monotonic()
             try:

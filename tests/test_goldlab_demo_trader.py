@@ -199,6 +199,42 @@ def test_promo_providers_have_their_own_cap(tmp_store, monkeypatch):
     assert dt.spent_today(promo=False) == 0.5 and dt.spent_today(promo=True) > 0
 
 
+def test_symbols_share_one_cost_ledger_and_cap(tmp_store, tmp_path, monkeypatch):
+    shared = tmp_path / "shared" / "costs.jsonl"
+    monkeypatch.setenv("GOLDLAB_DEMO_COSTS", str(shared))
+    monkeypatch.setenv("GOLDLAB_DEMO_MAX_USD", "1")
+    reply = lambda s, u: LLMReply('{"ok": 1}', 1000, 500)  # noqa: E731
+    monkeypatch.setattr(dt, "SYMBOL", "NAS100")
+    assert dt.ask_json("decider", "google:gemini-4-hydrogen", "s", "u", max_out=900, chat=reply) == {"ok": 1}
+    one = dt.spent_today(promo=False)
+    monkeypatch.setattr(dt, "SYMBOL", "XAUUSD")
+    shared.parent.joinpath("costs.jsonl").write_text(shared.read_text(encoding="utf-8") +
+                                                       json.dumps({"day": dt.kst_day(), "model": "google:x", "usd": 0.999, "symbol": "XAUUSD"}) + "\n", encoding="utf-8")
+    assert dt.spent_today(promo=False) == pytest.approx(one + 0.999)
+    assert dt.ask_json("decider", "google:gemini-4-hydrogen", "s", "u", max_out=900, chat=reply) is None   # the other symbol used the cap
+    assert not (tmp_store / "costs.jsonl").exists()
+    assert json.loads(shared.read_text(encoding="utf-8").splitlines()[0])["symbol"] == "NAS100"
+
+
+def test_one_engine_per_symbol():
+    a = dt.single_instance("TESTSYM1")
+    try:
+        assert a is not None and dt.single_instance("TESTSYM1") is None
+    finally:
+        a.close()
+    b = dt.single_instance("TESTSYM1")
+    assert b is not None
+    b.close()
+
+
+def test_instrument_names_and_spreads(monkeypatch):
+    assert dt.instrument_name("NAS100").startswith("나스닥") and dt.typical_spread("NAS100") == 0.9
+    assert dt.typical_spread("XAUUSD") == 0.3 and dt.instrument_name("ZZZ") == "ZZZ"
+    monkeypatch.setenv("GOLDLAB_DEMO_SPREAD", "1.5")
+    assert dt.typical_spread("NAS100") == 1.5
+    assert "금(XAUUSD)" in dt.DECIDE_SYSTEM                 # the name the engine swaps per symbol
+
+
 def test_order_code_lives_only_in_the_demo_trader():
     root = Path(dt.__file__).resolve().parent
     hits = [p.name for p in root.rglob("*.py") if "order_send" in p.read_text(encoding="utf-8")]

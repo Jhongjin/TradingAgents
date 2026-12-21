@@ -246,9 +246,11 @@ def bh_q(ps: Sequence[float]) -> list[float]:
     return q
 
 
-def study(bars: Sequence[Mapping[str, float]], *, spread: float = STUDY_SPREAD, baseline_every: int = 3) -> dict[str, Any]:
+def study(bars: Sequence[Mapping[str, float]], *, spread: float | None = None, baseline_every: int = 3) -> dict[str, Any]:
     """Replay every trigger over ``bars`` (dicts with t, st, o, h, l, c, oldest first)."""
 
+    if spread is None:
+        spread = _spread()
     s = series(bars)
     h1 = h1_trend_series(bars)
     n = len(bars)
@@ -316,6 +318,12 @@ def study(bars: Sequence[Mapping[str, float]], *, spread: float = STUDY_SPREAD, 
             "baseline": baseline, "rows": rows}
 
 
+def _spread(symbol: str | None = None) -> float:
+    from .demo_trader import typical_spread
+
+    return typical_spread(symbol)
+
+
 def stats() -> dict[str, Any]:
     return _read("trigger-stats.json", {})
 
@@ -339,7 +347,7 @@ def run_study(mt5: Any, symbol: str, to_utc: Any, *, log: Any = print) -> dict[s
         log("지식: 과거 5분봉을 충분히 읽지 못해 시장 연구를 건너뜀")
         return None
     bars = _bars(rates, to_utc)
-    out = study(bars)
+    out = study(bars, spread=_spread(symbol))
     _write("trigger-stats.json", out)
     cut = regate()
     if cut:
@@ -359,7 +367,7 @@ def record_event(m5: Sequence[Mapping[str, float]], tick: Any, fired: Sequence[s
     last = m5[-1]
     append_jsonl("events.jsonl", {"at": _now(), "day": kst_day(), "st": int(last["st"]), "t": int(last["t"]),
                                   "triggers": list(fired), "close": round(last["c"], 2), "atr": round(atr(m5), 3),
-                                  "spread": round(float(tick.ask) - float(tick.bid), 3) if tick is not None else STUDY_SPREAD,
+                                  "spread": round(float(tick.ask) - float(tick.bid), 3) if tick is not None else _spread(),
                                   "session": session_of(last["t"]), "asked": asked, "why_not": why_not, "dry_run": dry_run})
 
 
@@ -389,8 +397,8 @@ def update_shadow(mt5: Any, symbol: str, *, force: bool = False) -> int:
         if i is None:
             continue
         risk, reward = STOP_ATR * e["atr"], TARGET_ATR * e["atr"]
-        lr = bracket(bars, i, "long", risk, reward, e.get("spread") or STUDY_SPREAD)
-        sr = bracket(bars, i, "short", risk, reward, e.get("spread") or STUDY_SPREAD)
+        lr = bracket(bars, i, "long", risk, reward, e.get("spread") or _spread())
+        sr = bracket(bars, i, "short", risk, reward, e.get("spread") or _spread())
         if lr is None or sr is None:
             continue
         bar_label = datetime.fromtimestamp(int(e["t"]), timezone.utc).strftime("%Y-%m-%d %H:%M")
@@ -624,7 +632,9 @@ def curate(trades: Sequence[Mapping[str, Any]], *, ask: Any, model: str, log: An
         live=json.dumps(_live_record(trades), ensure_ascii=False) or "{}",
         shadow=json.dumps(shadow_summary(), ensure_ascii=False),
         trades="\n".join(trade_lines) or "(아직 없음)")
-    out = ask("curator", model, CURATE_SYSTEM, user, max_out=5000)
+    from .demo_trader import instrument_name
+
+    out = ask("curator", model, CURATE_SYSTEM.replace("금(XAUUSD)", instrument_name()), user, max_out=5000)
     if not isinstance(out, dict):
         return None
     accepted, cut = gate(out, trades, rows)

@@ -33,3 +33,6 @@ Source of truth for the model-written parts is `logs/demo-trader/knowledge.json`
 - No order code in `demo_knowledge.py` (test enforces). No account number, login or server name in any file sent to a model.
 - To change the bracket, stability bar or gate, edit constants in `demo_knowledge.py`, run `tests/test_goldlab_demo_knowledge.py`, then `study`.
 - Human-facing pages (web) are a later stage; do not build them unless asked.
+
+## Several symbols (12-21)
+One engine per symbol (GOLDLAB_DEMO_SYMBOLS, default XAUUSD,NAS100), started by automation/goldlab_demo_trader_loop.py. Gold data stays in logs/demo-trader; other symbols use logs/demo-trader-<symbol> with their own trades, study and wiki. All share logs/demo-trader/costs.jsonl, so the daily caps cover every symbol together. A per-symbol localhost port stops a twin engine. Run CLI commands for a symbol with GOLDLAB_DEMO_SYMBOL, GOLDLAB_DEMO_DIR and GOLDLAB_DEMO_COSTS set the same way.
