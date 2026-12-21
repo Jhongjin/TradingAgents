@@ -40,6 +40,7 @@ TARGET_ATR = 3.0
 MAX_HOLD_BARS = 48            # four hours of M5
 STUDY_SPREAD = 0.30           # typical demo XAUUSD spread, in price
 MIN_ROW_N = 10
+REFIRE_BARS = 6               # one event per trigger per 30 minutes in the study
 STABLE_N = 50
 STABLE_EDGE = 0.10
 LIVE_PROOF_N = 5
@@ -228,13 +229,17 @@ def study(bars: Sequence[Mapping[str, float]], *, spread: float = STUDY_SPREAD, 
     events: dict[str, list[tuple[bool, float]]] = defaultdict(list)
     base: dict[str, list[tuple[bool, float]]] = defaultdict(list)
     fired_bars = 0
+    last_fire: dict[str, int] = {}
     for i in range(300, n - MAX_HOLD_BARS - 1):
         a = s["atr"][i]
         if a <= 0:
             continue
         first = bars[i]["t"] < half
         ctx = [f"세션:{session_of(bars[i]['t'])}"] + ([f"H1:{h1[i]}"] if h1[i] else [])
-        fired = triggers_at(bars, s, i)
+        # the same trigger on neighbouring bars is one event, not several: count it once per 30 minutes
+        fired = [t for t in triggers_at(bars, s, i) if i - last_fire.get(t, -10**9) >= REFIRE_BARS]
+        for t in fired:
+            last_fire[t] = i
         take_base = i % baseline_every == 0
         if not fired and not take_base:
             continue
@@ -290,7 +295,7 @@ def run_study(mt5: Any, symbol: str, to_utc: Any, *, log: Any = print) -> dict[s
     from .demo_trader import _bars
 
     rates = None
-    for n in (100_000, 50_000, 20_000):
+    for n in (99_000, 50_000, 20_000):           # the terminal's limit is maxbars, counted from bar 0
         rates = mt5.copy_rates_from_pos(symbol, mt5.TIMEFRAME_M5, 1, n)
         if rates is not None and len(rates) > 2000:
             break
@@ -487,6 +492,8 @@ CURATE_SYSTEM = """당신은 금(XAUUSD) 단기 매매를 배우는 AI의 지식
 - 상태는 관찰 중 / 유효 / 버림. 유효·버림은 모의 거래 5회 이상이거나 '안정' 표시된 연구 칸이 있어야 하고, 아니면 코드가 관찰 중으로 내립니다.
 - 연구 칸의 '기준 대비'는 아무 때나 같은 조건으로 들어갔을 때보다 얼마나 나았는지입니다(R). 평균 R 자체보다 이것을 봅니다. 앞/뒤 절반에서 부호가 다르면 우연일 가능성이 큽니다.
 - 가설은 아직 모르는 것 중 다음 거래로 검증할 만한 것입니다. 검증 방법과 필요한 표본 수를 적습니다.
+- 수량은 코드가 0.01랏으로 고정합니다. 크기 조절 규칙은 쓰지 않습니다. 규칙은 언제 들어가고 언제 피하는지, 손절·목표를 어디에 두는지만 다룹니다.
+- 지금은 배우는 단계입니다. 근거가 약한 칸까지 금지 규칙으로 만들면 거래가 줄어 배울 기회가 사라집니다. 금지는 '안정'으로 나쁜 칸에만 걸고, 나머지는 관찰 중으로 두어 모의 거래로 확인하게 합니다.
 - 표본이 적으면 단정하지 않습니다. 짧고 구체적으로, 한국어로 씁니다.
 JSON 하나만 답합니다."""
 
@@ -594,12 +601,20 @@ def context(fired: Sequence[str], state: Mapping[str, Any], trades: Sequence[Map
     if rows:
         out.append(f"과거 연구({(st.get('meta') or {}).get('bracket')}; 기준 = 아무 때나 진입: 롱 {(base.get('long') or {}).get('avg_r', 0):+.2f}R, 숏 {(base.get('short') or {}).get('avg_r', 0):+.2f}R)")
         ctx = [f"세션:{state.get('session')}", f"H1:{state.get('h1_trend')}"]
+        noise: list[str] = []
         for trig in fired:
             for side in SIDES:
                 for key in [f"{trig}|{side}"] + [f"{trig}|{side}|{c}" for c in ctx]:
                     r = rows.get(key)
-                    if r and r.get("edge") is not None and r.get("edge_a") is not None and r.get("edge_b") is not None:
+                    if not (r and r.get("edge") is not None and r.get("edge_a") is not None and r.get("edge_b") is not None):
+                        continue
+                    if r.get("stable") or abs(r["edge"]) >= STABLE_EDGE:
                         out.append("- " + _row_line(key, r))
+                    else:
+                        noise.append(key)
+        if noise:
+            # small differences are noise: they are not a reason to enter or to wait
+            out.append(f"- 기준과 차이 없음(±{STABLE_EDGE:.2f}R 미만, 판단 근거 아님): " + ", ".join(noise))
     pages = [s for s in k["setups"].values() if set(s.get("triggers") or ()) & set(fired)][:3]
     if pages:
         out.append("관련 셋업 페이지:")
