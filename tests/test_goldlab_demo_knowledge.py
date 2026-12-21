@@ -72,6 +72,33 @@ def test_study_on_a_random_walk_finds_rows_but_little_that_is_stable():
     assert st["baseline"]["long"]["avg_r"] < 0.05
 
 
+def test_q_values_follow_benjamini_hochberg_and_gate_stability():
+    q = kb.bh_q([0.01, 0.04, 0.03, 0.5])
+    assert q == pytest.approx([0.04, 0.0533333, 0.0533333, 0.5], abs=1e-6)
+    assert kb.welch_p([1.0] * 30 + [0.0] * 30, [0.0] * 60 + [1.0] * 2) < 0.001
+    assert kb.welch_p([0.1, -0.1] * 40, [0.1, -0.1] * 40) == pytest.approx(1.0)
+    st = kb.study(synthetic())
+    for r in st["rows"].values():
+        assert r["stable"] <= r["split_ok"]
+        if r["stable"]:
+            assert r["q"] <= kb.STABLE_Q
+        if r["n"] < kb.STABLE_N:
+            assert r["q"] is None and not r["stable"]
+
+
+def test_regate_demotes_a_setup_when_the_study_loses_its_evidence(tmp_store):
+    (tmp_store / "knowledge.json").write_text(json.dumps({
+        "setups": {"x": {"title": "교차 추종", "status": "유효", "triggers": ["EMA20·50 교차(위로)"], "summary": "s", "body": "b", "evidence": ["S:k|long"], "updated_at": "old"}},
+        "rules": [{"text": "규칙", "evidence": ["S:k|long"]}], "hypotheses": [], "changed": "c", "updated_at": "old"}), encoding="utf-8")
+    rows = {"k|long": {"n": 80, "edge": 0.2, "edge_a": 0.2, "edge_b": 0.2, "split_ok": True, "q": 0.6, "stable": False}}
+    (tmp_store / "trigger-stats.json").write_text(json.dumps({"meta": {}, "baseline": {}, "rows": rows}), encoding="utf-8")
+    cut = kb.regate([])
+    assert cut and "관찰 중" in cut[0]
+    k = kb.knowledge()
+    assert k["setups"]["x"]["status"] == "관찰 중" and k["rules"][0]["text"] == "규칙"
+    assert kb.regate([]) == []                                # nothing left to change
+
+
 def test_gate_cuts_claims_without_evidence():
     trades = [{"id": "T1", "setup": "돌파", "plan": {"side": "long"}, "result": {"r": 1.5}}]
     study_rows = {"2시간 고점 돌파|long": {"stable": False, "edge": 0.2}, "2시간 저점 이탈|short": {"stable": True, "edge": 0.12}}

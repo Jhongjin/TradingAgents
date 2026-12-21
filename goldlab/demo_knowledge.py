@@ -43,6 +43,7 @@ MIN_ROW_N = 10
 REFIRE_BARS = 6               # one event per trigger per 30 minutes in the study
 STABLE_N = 50
 STABLE_EDGE = 0.10
+STABLE_Q = 0.10               # Benjamini-Hochberg false-discovery limit over all rows with n >= STABLE_N
 LIVE_PROOF_N = 5
 STUDY_MAX_AGE_DAYS = 7
 SHADOW_EVERY_MINUTES = 30
@@ -219,6 +220,32 @@ def _agg(samples: Sequence[tuple[bool, float]]) -> dict[str, Any]:
             "avg_r_a": avg(a), "avg_r_b": avg(b), "n_a": len(a), "n_b": len(b)}
 
 
+def welch_p(x: Sequence[float], y: Sequence[float]) -> float:
+    """Two-sided p of mean(x) != mean(y), Welch t with a normal tail (n >= 50 here). Overlapping
+    trades make it optimistic, so it is a floor on luck, not proof."""
+
+    nx, ny = len(x), len(y)
+    if nx < 2 or ny < 2:
+        return 1.0
+    mx, my = sum(x) / nx, sum(y) / ny
+    vx = sum((v - mx) ** 2 for v in x) / (nx - 1)
+    vy = sum((v - my) ** 2 for v in y) / (ny - 1)
+    se = math.sqrt(vx / nx + vy / ny)
+    return 1.0 if se <= 0 else math.erfc(abs(mx - my) / se / math.sqrt(2))
+
+
+def bh_q(ps: Sequence[float]) -> list[float]:
+    """Benjamini-Hochberg q-values: with ~100 rows some look good by luck; q says how likely."""
+
+    m = len(ps)
+    q = [1.0] * m
+    prev = 1.0
+    for rank, i in zip(range(m, 0, -1), sorted(range(m), key=lambda j: ps[j], reverse=True)):
+        prev = min(prev, ps[i] * m / rank)
+        q[i] = prev
+    return q
+
+
 def study(bars: Sequence[Mapping[str, float]], *, spread: float = STUDY_SPREAD, baseline_every: int = 3) -> dict[str, Any]:
     """Replay every trigger over ``bars`` (dicts with t, st, o, h, l, c, oldest first)."""
 
@@ -269,10 +296,19 @@ def study(bars: Sequence[Mapping[str, float]], *, spread: float = STUDY_SPREAD, 
         g["edge"] = edge(g["avg_r"], b.get("avg_r"))
         g["edge_a"] = edge(g["avg_r_a"], b.get("avg_r_a"))
         g["edge_b"] = edge(g["avg_r_b"], b.get("avg_r_b"))
-        g["stable"] = bool(g["n"] >= STABLE_N and g["n_a"] >= 10 and g["n_b"] >= 10
-                           and g["edge_a"] is not None and g["edge_b"] is not None
-                           and g["edge_a"] * g["edge_b"] > 0 and abs(g["edge_a"]) >= STABLE_EDGE and abs(g["edge_b"]) >= STABLE_EDGE)
+        g["split_ok"] = bool(g["n"] >= STABLE_N and g["n_a"] >= 10 and g["n_b"] >= 10
+                             and g["edge_a"] is not None and g["edge_b"] is not None
+                             and g["edge_a"] * g["edge_b"] > 0 and abs(g["edge_a"]) >= STABLE_EDGE and abs(g["edge_b"]) >= STABLE_EDGE)
+        bs = base.get(bkey) or base.get(parts[1]) or []
+        g["p"] = round(welch_p([r for _, r in v], [r for _, r in bs]), 4) if g["n"] >= STABLE_N else None
+        g["q"] = None
         rows[k] = g
+    tested = [k for k, g in rows.items() if g["p"] is not None]
+    for k, q in zip(tested, bh_q([rows[k]["p"] for k in tested])):
+        rows[k]["q"] = round(q, 3)
+    for g in rows.values():
+        # stable = same sign in both halves AND not one of the rows that look good by luck among many
+        g["stable"] = bool(g["split_ok"] and g["q"] is not None and g["q"] <= STABLE_Q)
     fmt = lambda t: datetime.fromtimestamp(int(t), timezone.utc).strftime("%Y-%m-%d")  # noqa: E731
     return {"meta": {"made_at": _now(), "bars": n, "from": fmt(bars[0]["t"]) if n else None, "to": fmt(bars[-1]["t"]) if n else None,
                      "split_at": fmt(half) if n else None, "trigger_bars": fired_bars,
@@ -305,6 +341,9 @@ def run_study(mt5: Any, symbol: str, to_utc: Any, *, log: Any = print) -> dict[s
     bars = _bars(rates, to_utc)
     out = study(bars)
     _write("trigger-stats.json", out)
+    cut = regate()
+    if cut:
+        log(f"지식: 새 연구로 기존 위키 재검사 — {len(cut)}건 조정")
     render_wiki()
     m = out["meta"]
     log(f"지식: 시장 연구 갱신 — 5분봉 {m['bars']:,}개 ({m['from']}~{m['to']}), 트리거 칸 {len(out['rows'])}개, 안정 {sum(1 for r in out['rows'].values() if r['stable'])}개")
@@ -486,11 +525,41 @@ def gate(proposal: Mapping[str, Any], trades: Sequence[Mapping[str, Any]], study
     return {"rules": rules, "setups": setups, "hypotheses": hyps}, cut
 
 
+def regate(trades: Sequence[Mapping[str, Any]] | None = None) -> list[str]:
+    """Run the gate again on the wiki as it stands (free, no model). A new study can take away the
+    evidence a setup was promoted on; then it drops back to 관찰 중 until the curator looks again."""
+
+    from .demo_trader import load_trades
+
+    k = knowledge()
+    if not (k.get("setups") or k.get("rules")):
+        return []
+    trades = list(trades) if trades is not None else load_trades()
+    proposal = {"rules": k.get("rules") or [], "hypotheses": k.get("hypotheses") or [],
+                "setups": [{**s, "slug": slug} for slug, s in (k.get("setups") or {}).items()]}
+    accepted, cut = gate(proposal, trades, stats().get("rows") or {})
+    if not cut:
+        return []
+    for slug, s in accepted["setups"].items():       # keep the curator's dates where nothing changed
+        old = k["setups"].get(slug) or {}
+        if old.get("status") == s["status"]:
+            s["updated_at"] = old.get("updated_at", s["updated_at"])
+    new = {**k, **accepted, "cut": [f"(연구 재검사) {c}" for c in cut], "regated_at": _now()}
+    from .demo_trader import append_jsonl
+
+    append_jsonl("knowledge-history.jsonl", {"at": _now(), "old": k, "new": new, "by": "regate"})
+    _write("knowledge.json", new)
+    _write("rulebook.json", {"rules": [r["text"] for r in new["rules"]], "changed": new.get("changed", ""),
+                             "updated_at": new.get("updated_at"), "reviews_used": new.get("reviews_used", 0)})
+    return cut
+
+
 CURATE_SYSTEM = """당신은 금(XAUUSD) 단기 매매를 배우는 AI의 지식 관리자입니다. 지금까지의 숫자를 읽고 위키(셋업 페이지·규칙·가설)를 고쳐 씁니다.
 - 숫자는 모두 코드가 계산했습니다. 새 숫자를 만들지 않습니다.
 - 모든 규칙과 셋업에는 근거를 붙입니다. 근거 형식: "T:<거래 id>"(닫힌 모의 거래), "S:<연구 칸 키>"(과거 데이터 연구), "L:<셋업 이름>"(모의 거래 셋업별 기록). 근거 없는 규칙은 코드가 지웁니다.
 - 상태는 관찰 중 / 유효 / 버림. 유효·버림은 모의 거래 5회 이상이거나 '안정' 표시된 연구 칸이 있어야 하고, 아니면 코드가 관찰 중으로 내립니다.
 - 연구 칸의 '기준 대비'는 아무 때나 같은 조건으로 들어갔을 때보다 얼마나 나았는지입니다(R). 평균 R 자체보다 이것을 봅니다. 앞/뒤 절반에서 부호가 다르면 우연일 가능성이 큽니다.
+- 칸이 100개가 넘어 몇 개는 운으로 좋아 보입니다. q는 그 칸이 운일 확률의 추정입니다. '안정'은 앞/뒤 같은 부호이면서 q 0.10 이하인 칸만이고, q가 큰 칸은 가설로만 씁니다.
 - 가설은 아직 모르는 것 중 다음 거래로 검증할 만한 것입니다. 검증 방법과 필요한 표본 수를 적습니다.
 - 수량은 코드가 0.01랏으로 고정합니다. 크기 조절 규칙은 쓰지 않습니다. 규칙은 언제 들어가고 언제 피하는지, 손절·목표를 어디에 두는지만 다룹니다.
 - 지금은 배우는 단계입니다. 근거가 약한 칸까지 금지 규칙으로 만들면 거래가 줄어 배울 기회가 사라집니다. 금지는 '안정'으로 나쁜 칸에만 걸고, 나머지는 관찰 중으로 두어 모의 거래로 확인하게 합니다.
@@ -508,7 +577,7 @@ CURATE_USER = """[지금 위키 — 셋업]
 
 [과거 데이터 연구 — {bracket}, {period}]
 기준(아무 때나 진입): {baseline}
-트리거별 칸(키: 횟수, 평균 R, 기준 대비, 앞/뒤 절반 기준 대비, 안정):
+트리거별 칸(키: 횟수, 평균 R, 기준 대비, 앞/뒤 절반 기준 대비, 우연 확률 q, 안정):
 {rows}
 
 [모의 거래 — 셋업별 기록(코드 계산), 키는 L:셋업 이름]
@@ -529,7 +598,8 @@ CURATE_USER = """[지금 위키 — 셋업]
 
 def _row_line(k: str, r: Mapping[str, Any]) -> str:
     return (f"S:{k}: {r['n']}회, 평균 {r['avg_r']:+.2f}R, 기준 대비 {r['edge']:+.2f}, 앞/뒤 {r['edge_a']:+.2f}/{r['edge_b']:+.2f}"
-            + (", 안정" if r.get("stable") else ""))
+            + (f", 우연 확률 q={r['q']:.2f}" if r.get("q") is not None else "")
+            + (", 안정" if r.get("stable") else (", 앞/뒤 같은 부호지만 우연일 수 있음" if r.get("split_ok") else "")))
 
 
 def curate(trades: Sequence[Mapping[str, Any]], *, ask: Any, model: str, log: Any = print) -> dict[str, Any] | None:
@@ -645,7 +715,7 @@ WIKI_README = """# 모의계좌 AI 매매 — 지식 위키
 
 ## 관문(코드가 막는 것)
 1. 규칙·셋업의 근거는 `T:<닫힌 거래 id>`, `S:<연구 칸 키>`, `L:<셋업 이름>` 중 하나여야 하고, 실제로 있어야 합니다. 없으면 지웁니다.
-2. `유효`·`버림`은 모의 거래 5회 이상 같은 부호, 또는 앞/뒤 절반 모두 같은 부호로 기준을 넘은 연구 칸(안정)이 있어야 합니다. 아니면 `관찰 중`.
+2. `유효`·`버림`은 모의 거래 5회 이상 같은 부호, 또는 안정된 연구 칸(앞/뒤 절반 모두 같은 부호로 기준을 0.10R 넘고, 칸 100여 개를 한꺼번에 본 보정 q가 0.10 이하)이 있어야 합니다. 아니면 `관찰 중`. 연구가 다시 돌면 기존 상태도 다시 검사합니다.
 3. 규칙 10개, 셋업 15개, 가설 10개까지.
 4. 숫자는 모두 코드가 계산합니다. 모델이 쓴 숫자는 근거로 치지 않습니다.
 
@@ -677,9 +747,9 @@ def render_wiki(trades: Sequence[Mapping[str, Any]] | None = None) -> Path:
     lines = ["# 과거 데이터 연구 — 트리거별", "", f"코드 생성 {meta.get('made_at', '-')} · 5분봉 {meta.get('bars', 0):,}개 ({meta.get('from')}~{meta.get('to')}) · 앞/뒤 경계 {meta.get('split_at')}",
              f"기준 브래킷: {meta.get('bracket', '-')}", "",
              f"아무 때나 진입한 기준: 롱 {_fmt_r((base.get('long') or {}).get('avg_r'))}R ({(base.get('long') or {}).get('n', 0)}회), 숏 {_fmt_r((base.get('short') or {}).get('avg_r'))}R ({(base.get('short') or {}).get('n', 0)}회)", "",
-             "| 키 | 횟수 | 평균 R | 기준 대비 | 앞 절반 | 뒤 절반 | 안정 |", "|---|---|---|---|---|---|---|"]
+             "| 키 | 횟수 | 평균 R | 기준 대비 | 앞 절반 | 뒤 절반 | 우연 확률 q | 안정 |", "|---|---|---|---|---|---|---|---|"]
     for key, r in sorted(rows.items(), key=lambda kv: (not kv[1]["stable"], -(abs(kv[1]["edge"]) if kv[1]["edge"] is not None else 0))):
-        lines.append(f"| {key} | {r['n']} | {_fmt_r(r['avg_r'])} | {_fmt_r(r['edge'])} | {_fmt_r(r['edge_a'])} | {_fmt_r(r['edge_b'])} | {'안정' if r['stable'] else ''} |")
+        lines.append(f"| {key} | {r['n']} | {_fmt_r(r['avg_r'])} | {_fmt_r(r['edge'])} | {_fmt_r(r['edge_a'])} | {_fmt_r(r['edge_b'])} | {'-' if r.get('q') is None else format(r['q'], '.2f')} | {'안정' if r['stable'] else ('앞뒤 같음·우연 가능' if r.get('split_ok') else '')} |")
     (d / "stats" / "triggers.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     # stats/live.md

@@ -14,6 +14,9 @@ The engine (`goldlab/demo_trader.py`) trades a DEMO account and reviews every cl
 2. `logs/demo-trader/wiki/README.md` — who writes what and the gate rules.
 3. `logs/demo-trader/wiki/stats/triggers.md` — one-year replay of every trigger (code).
 4. `logs/demo-trader/wiki/stats/live.md` — demo trades by setup and shadow scoring (code).
+5. `logs/demo-trader/wiki/stats/experiments.md` — offline experiments and what was rejected (multiple-testing q, CatBoost: no edge). Read before proposing a new library or model; `scripts/goldlab_edge_check.py` reruns them in a throwaway `uv run --with catboost` env, never the engine venv.
+
+"Stable" study rows = same sign in both halves AND Benjamini-Hochberg q <= 0.10 over all rows with n >= 50. A new study re-gates the wiki for free (`regate`).
 5. `logs/demo-trader/wiki/setups/*.md`, `rules.md`, `hypotheses.md` — the curator model's beliefs.
 Source of truth for the model-written parts is `logs/demo-trader/knowledge.json`; the md is rendered from it.
 
