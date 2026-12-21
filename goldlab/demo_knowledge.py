@@ -558,7 +558,8 @@ def curate(trades: Sequence[Mapping[str, Any]], *, ask: Any, model: str, log: An
     if not isinstance(out, dict):
         return None
     accepted, cut = gate(out, trades, rows)
-    new = {**accepted, "changed": str(out.get("changed") or "")[:600], "updated_at": _now(), "reviews_used": len(reviewed), "cut": cut}
+    new = {**accepted, "changed": str(out.get("changed") or "")[:600], "updated_at": _now(), "reviews_used": len(reviewed),
+           "shadow_used": shadow_summary()["n"], "cut": cut}
     from .demo_trader import append_jsonl
 
     append_jsonl("knowledge-history.jsonl", {"at": _now(), "old": k, "new": new})

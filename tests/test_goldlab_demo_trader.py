@@ -189,6 +189,16 @@ def test_no_model_call_past_the_daily_cap(tmp_store, monkeypatch):
     assert out is None and not called
 
 
+def test_promo_providers_have_their_own_cap(tmp_store, monkeypatch):
+    monkeypatch.setenv("GOLDLAB_DEMO_MAX_USD", "0.01")
+    monkeypatch.setenv("GOLDLAB_DEMO_PROMO_MAX_USD", "8")
+    dt.append_jsonl("costs.jsonl", {"day": dt.kst_day(), "model": "google:gemini-4-hydrogen", "usd": 0.5})
+    reply = lambda s, u: LLMReply('{"ok": 1}', 100, 50)  # noqa: E731
+    assert dt.ask_json("decider", "google:gemini-4-hydrogen", "s", "u", max_out=900, chat=reply) is None
+    assert dt.ask_json("reviewer", "anthropic:claude-opus-5-5", "s", "u", max_out=900, chat=reply) == {"ok": 1}
+    assert dt.spent_today(promo=False) == 0.5 and dt.spent_today(promo=True) > 0
+
+
 def test_order_code_lives_only_in_the_demo_trader():
     root = Path(dt.__file__).resolve().parent
     hits = [p.name for p in root.rglob("*.py") if "order_send" in p.read_text(encoding="utf-8")]

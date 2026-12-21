@@ -51,6 +51,8 @@ MAX_LOSSES_PER_DAY = 6
 ASK_COOLDOWN_MINUTES = 15
 MAX_ASKS_PER_DAY = 60
 RULEBOOK_EVERY = 5
+SHADOW_CURATE_MIN = 10        # new shadow-scored events that justify a rewrite without new reviews
+SHADOW_CURATE_HOURS = 12
 DEFAULT_CAP_USD = 2.0
 DEFAULT_DECIDER = "google:gemini-4-hydrogen"
 DEFAULT_REVIEWER = "anthropic:claude-opus-5-5"
@@ -297,9 +299,35 @@ def rulebook() -> list[str]:
 # --------------------------------------------------------------------------
 # models (paid, capped per KST day)
 # --------------------------------------------------------------------------
-def spent_today() -> float:
+PROMO_PROVIDERS = ("anthropic", "openai")     # paid from the operator's promotional credit (12-21)
+DEFAULT_PROMO_CAP_USD = 8.0
+
+
+def is_promo(spec: str) -> bool:
+    return str(spec or "").partition(":")[0] in PROMO_PROVIDERS
+
+
+def promo_cap_usd() -> float:
+    try:
+        return float(os.getenv("GOLDLAB_DEMO_PROMO_MAX_USD", str(DEFAULT_PROMO_CAP_USD)))
+    except ValueError:
+        return DEFAULT_PROMO_CAP_USD
+
+
+def cap_for(spec: str) -> float:
+    return promo_cap_usd() if is_promo(spec) else cap_usd()
+
+
+def spent_today(promo: bool | None = None) -> float:
+    """Today's model spend (KST). ``promo`` True/False keeps only promo-credit or other providers."""
+
     day = kst_day()
-    return round(sum(float(r.get("usd") or 0) for r in read_jsonl("costs.jsonl") if r.get("day") == day), 6)
+    return round(sum(float(r.get("usd") or 0) for r in read_jsonl("costs.jsonl")
+                     if r.get("day") == day and (promo is None or is_promo(r.get("model")) == promo)), 6)
+
+
+def spent_total(promo: bool = True) -> float:
+    return round(sum(float(r.get("usd") or 0) for r in read_jsonl("costs.jsonl") if is_promo(r.get("model")) == promo), 4)
 
 
 def default_chat(spec: str) -> Callable[[str, str], Any]:
@@ -318,7 +346,7 @@ def ask_json(role: str, spec: str, system: str, user: str, *, max_out: int, chat
     model = spec.partition(":")[2]
     pin, pout = prices().get(model, FALLBACK_PRICE)
     estimate = ((len(system) + len(user)) / 1.2 * pin + max_out * pout) / 1_000_000
-    left = cap_usd() - spent_today()
+    left = cap_for(spec) - spent_today(promo=is_promo(spec))
     if estimate > left:
         log(f"예산: {role} 호출 생략 (예상 ${estimate:.3f}, 오늘 남은 ${left:.3f})")
         return None
@@ -672,7 +700,17 @@ class Engine:
                 done = int(json.loads(p.read_text(encoding="utf-8")).get("reviews_used") or 0)
             except (OSError, ValueError):
                 done = 0
-        if not force and (not trades or len(trades) - done < RULEBOOK_EVERY):
+        due = bool(trades) and len(trades) - done >= RULEBOOK_EVERY
+        if not force and not due:
+            # quiet days still teach: rewrite once waits and skipped triggers have piled up
+            from .demo_knowledge import knowledge, shadow_summary
+
+            k = knowledge()
+            n_shadow = shadow_summary()["n"]
+            last = k.get("updated_at")
+            old_enough = not last or datetime.now(timezone.utc) - datetime.fromisoformat(last) >= timedelta(hours=SHADOW_CURATE_HOURS)
+            due = old_enough and n_shadow - int(k.get("shadow_used") or 0) >= SHADOW_CURATE_MIN
+        if not force and not due:
             return
         # the rulebook is now one part of the wiki: the curator rewrites setups, rules and
         # hypotheses together, and code keeps only what the evidence supports
@@ -694,7 +732,7 @@ def write_report() -> Path:
     closed = [t for t in trades if t.get("result")]
     book = rulebook()
     lines = ["# 모의계좌 AI 매매 기록", "",
-             f"갱신 {datetime.now(KST).strftime('%Y-%m-%d %H:%M')} KST · 모의계좌 전용 · 오늘 모델 비용 ${spent_today():.3f} / ${cap_usd():.2f}", ""]
+             f"갱신 {datetime.now(KST).strftime('%Y-%m-%d %H:%M')} KST · 모의계좌 전용 · 오늘 모델 비용: Gemini ${spent_today(promo=False):.3f} / ${cap_usd():.2f} · Opus·OpenAI(프로모션) ${spent_today(promo=True):.3f} / ${promo_cap_usd():.2f} · 프로모션 누적 ${spent_total():.2f}", ""]
     open_ = [t for t in trades if t.get("status") == "open"]
     if open_:
         t = open_[0]
@@ -753,7 +791,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             info = eng.ensure()
             tick = mt5.symbol_info_tick(SYMBOL)
             print(json.dumps({**info, "symbol": SYMBOL, "bid": tick.bid if tick else None, "ask": tick.ask if tick else None,
-                              "our_positions": len(eng.our_positions()), "spent_today": spent_today(), "cap": cap_usd()}, ensure_ascii=False))
+                              "our_positions": len(eng.our_positions()), "spent_today": spent_today(promo=False), "cap": cap_usd(), "promo_spent_today": spent_today(promo=True), "promo_cap": promo_cap_usd(), "promo_total": spent_total()}, ensure_ascii=False))
             return 0
         if args.cmd == "study":
             from .demo_knowledge import run_study
@@ -771,7 +809,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             m5 = _bars(mt5.copy_rates_from_pos(SYMBOL, mt5.TIMEFRAME_M5, 0, 301), eng.to_utc)[:-1]
             eng.consider(m5, mt5.symbol_info_tick(SYMBOL), triggers(m5) or ["수동 질문(트리거 없음)"], force=True)
             return 0
-        log(f"엔진 시작 ({'연습' if eng.dry_run else '모의 주문'}) · 판단 {eng.decider} · 복기 {eng.reviewer} · 하루 ${cap_usd():.2f} · {lots()}랏")
+        log(f"엔진 시작 ({'연습' if eng.dry_run else '모의 주문'}) · 판단 {eng.decider} · 복기 {eng.reviewer} · 하루 Gemini ${cap_usd():.2f} / 프로모션 ${promo_cap_usd():.2f} · {lots()}랏")
         while True:
             started = time.monotonic()
             try:
