@@ -411,7 +411,9 @@ def read_terminal(days: int, *, lab_closes: Mapping[str, Mapping[int, float]] | 
 
     import MetaTrader5 as mt5  # Windows only; installed on the operator's PC
 
-    if not mt5.initialize():
+    from .mt5_terminal import initialize_real
+
+    if not initialize_real(mt5):
         raise RuntimeError(f"MT5에 연결하지 못했습니다(터미널이 켜져 있고 로그인돼 있어야 합니다): {mt5.last_error()}")
     try:
         account = mt5.account_info()
@@ -480,7 +482,9 @@ def read_account(days: int = 30) -> dict[str, Any]:
 
     import MetaTrader5 as mt5
 
-    if not mt5.initialize():
+    from .mt5_terminal import initialize_real
+
+    if not initialize_real(mt5):
         raise RuntimeError(f"MT5에 연결하지 못했습니다(터미널이 켜져 있고 로그인돼 있어야 합니다): {mt5.last_error()}")
     try:
         account = mt5.account_info()

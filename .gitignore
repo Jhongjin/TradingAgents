@@ -227,3 +227,6 @@ gold-patterns.html
 # generated shorts (video binaries)
 shorts-out/
 *.mp4
+
+# AI demo trader journal (local)
+logs/demo-trader/

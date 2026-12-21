@@ -105,6 +105,8 @@ def run(repo: Any, *, every: float = 3.0, heartbeat: str | None = None, rechoose
 
     import MetaTrader5 as mt5
 
+    from .mt5_terminal import initialize_real
+
     chosen: dict[str, str] = {}
     chosen_at = 0.0
     connected = False
@@ -112,7 +114,7 @@ def run(repo: Any, *, every: float = 3.0, heartbeat: str | None = None, rechoose
         started = time.monotonic()
         try:
             if not connected:
-                if not mt5.initialize():
+                if not initialize_real(mt5):
                     raise RuntimeError(f"initialize failed: {mt5.last_error()}")
                 connected = True
             if not chosen or started - chosen_at > rechoose:

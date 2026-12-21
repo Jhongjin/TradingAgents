@@ -1,0 +1,810 @@
+"""AI demo trader: the model picks its own entries on a demo account, then reviews every closed trade.
+
+Approved by the operator on 2026-12-21 ("만들어도 된다") for a DEMO account only. Profit is
+not the goal yet; the goal is a journal of decisions with reasons, results and reviews that
+the model learns from.
+
+The loop, once per closed five-minute bar of gold:
+
+1. **Candidates (code).** Plain code computes the state (trend, RSI, ATR, range position,
+   session) and fires a trigger only at moments worth a question: a two-hour breakout, an
+   RSI extreme, an EMA cross, a trend pullback, a large bar. No trigger, no model call.
+2. **Decision (fast model).** One cheap call gets the state, the trigger, the rulebook the
+   model wrote for itself and its own record by setup (computed by code). It answers long,
+   short or wait, with a stop, a target and the reason in Korean.
+3. **Safety gate (code).** Every order re-checks that the attached terminal is the demo
+   terminal and that MT5 reports a demo account; stop and target are required and on the
+   right side, within distance bounds; the size is fixed (0.01 lot, hard cap 0.05); one
+   position at a time; trades and losses per day are capped. A failed check means no order.
+4. **Review (strong model).** When the stop or target is hit, code measures the result
+   (dollars, R, minutes held, best and worst excursion) and the model writes why it entered,
+   why it won or lost and one lesson. Numbers come from code, never from the model.
+5. **Rulebook (strong model).** Every few reviews the model rewrites its rulebook (at most
+   ten rules) from the lessons and the code's record by setup. The next decisions read it.
+
+Nothing here talks to the real-account terminal: the demo terminal is attached by path
+(``mt5_terminal.demo_path``) and the gate checks the terminal path, the trade mode and the
+server name before every order. Money spent on models is capped per KST day.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import time
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
+
+from .mt5_terminal import demo_path
+
+KST = timezone(timedelta(hours=9))
+REPO = Path(__file__).resolve().parent.parent
+MAGIC = 20261221
+SYMBOL = os.getenv("GOLDLAB_DEMO_SYMBOL") or "XAUUSD"
+LOTS_HARD_MAX = 0.05
+MAX_TRADES_PER_DAY = 12
+MAX_LOSSES_PER_DAY = 6
+ASK_COOLDOWN_MINUTES = 15
+MAX_ASKS_PER_DAY = 60
+RULEBOOK_EVERY = 5
+DEFAULT_CAP_USD = 2.0
+DEFAULT_DECIDER = "google:gemini-4-hydrogen"
+DEFAULT_REVIEWER = "anthropic:claude-opus-5-5"
+MAX_RULES = 10
+
+
+class Refused(RuntimeError):
+    """The safety gate said no. The engine logs it and places nothing."""
+
+
+def data_dir() -> Path:
+    d = Path(os.getenv("GOLDLAB_DEMO_DIR") or (REPO / "logs" / "demo-trader"))
+    (d / "trades").mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def lots() -> float:
+    try:
+        v = float(os.getenv("GOLDLAB_DEMO_LOTS", "0.01"))
+    except ValueError:
+        v = 0.01
+    return round(min(max(v, 0.01), LOTS_HARD_MAX), 2)
+
+
+def cap_usd() -> float:
+    try:
+        return float(os.getenv("GOLDLAB_DEMO_MAX_USD", str(DEFAULT_CAP_USD)))
+    except ValueError:
+        return DEFAULT_CAP_USD
+
+
+def kst_day(at: datetime | None = None) -> str:
+    return (at or datetime.now(timezone.utc)).astimezone(KST).strftime("%Y-%m-%d")
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+# --------------------------------------------------------------------------
+# indicators and state (pure)
+# --------------------------------------------------------------------------
+def ema(values: Sequence[float], n: int) -> list[float]:
+    a, out = 2 / (n + 1), []
+    for i, v in enumerate(values):
+        out.append(v if i == 0 else a * v + (1 - a) * out[-1])
+    return out
+
+
+def rsi(closes: Sequence[float], n: int = 14) -> float:
+    d = [closes[i] - closes[i - 1] for i in range(len(closes) - n, len(closes))]
+    up = sum(x for x in d if x > 0) / n
+    dn = -sum(x for x in d if x < 0) / n
+    return 100.0 if dn == 0 else 100 - 100 / (1 + up / dn)
+
+
+def atr(bars: Sequence[Mapping[str, float]], n: int = 14) -> float:
+    trs = []
+    for i in range(len(bars) - n, len(bars)):
+        b, p = bars[i], bars[i - 1]
+        trs.append(max(b["h"] - b["l"], abs(b["h"] - p["c"]), abs(b["l"] - p["c"])))
+    return sum(trs) / n
+
+
+def session_name(hour_utc: int) -> str:
+    if hour_utc < 7:
+        return "아시아장"
+    if hour_utc < 13:
+        return "유럽장"
+    if hour_utc < 21:
+        return "미국장"
+    return "미국장 마감 뒤"
+
+
+def features(m5: Sequence[Mapping[str, float]], h1: Sequence[Mapping[str, float]], *, bid: float, ask: float, digits: int = 2) -> dict[str, Any]:
+    """The state the model sees, from closed bars only. ``m5`` needs at least 300 bars, ``h1`` at least 60."""
+
+    c = [b["c"] for b in m5]
+    e20, e50 = ema(c[-200:], 20), ema(c[-200:], 50)
+    day = m5[-288:]
+    hi24, lo24 = max(b["h"] for b in day), min(b["l"] for b in day)
+    prior = m5[-25:-1]
+    hc = [b["c"] for b in h1]
+    h20, h50 = ema(hc, 20), ema(hc, 50)
+    r = lambda v: round(v, digits)  # noqa: E731
+    last_t = int(m5[-1]["t"])
+    return {
+        "symbol": SYMBOL,
+        "bar_time_utc": datetime.fromtimestamp(last_t, timezone.utc).strftime("%Y-%m-%d %H:%M"),
+        "session": session_name(datetime.fromtimestamp(last_t, timezone.utc).hour),
+        "bid": r(bid), "ask": r(ask), "spread": r(ask - bid),
+        "close": r(c[-1]),
+        "change_1h_pct": round((c[-1] / c[-13] - 1) * 100, 3),
+        "change_4h_pct": round((c[-1] / c[-49] - 1) * 100, 3),
+        "rsi14_m5": round(rsi(c), 1),
+        "ema20_m5": r(e20[-1]), "ema50_m5": r(e50[-1]),
+        "ema20_slope_30m": r(e20[-1] - e20[-7]),
+        "atr14_m5": r(atr(m5)),
+        "high_2h": r(max(b["h"] for b in prior)), "low_2h": r(min(b["l"] for b in prior)),
+        "high_24h": r(hi24), "low_24h": r(lo24),
+        "pos_in_24h_range_pct": round((c[-1] - lo24) / (hi24 - lo24) * 100) if hi24 > lo24 else 50,
+        "h1_trend": "상승" if h20[-1] > h50[-1] else "하락",
+        "change_24h_pct": round((hc[-1] / hc[-25] - 1) * 100, 3) if len(hc) >= 25 else None,
+        "last_12_m5_ohlc": [[r(b["o"]), r(b["h"]), r(b["l"]), r(b["c"])] for b in m5[-12:]],
+        "last_12_h1_close": [r(v) for v in hc[-12:]],
+    }
+
+
+def triggers(m5: Sequence[Mapping[str, float]]) -> list[str]:
+    """Moments worth asking about, on the last closed bar. Empty list = no model call."""
+
+    c = [b["c"] for b in m5]
+    last, prev = m5[-1], m5[-2]
+    prior = m5[-25:-1]
+    e20, e50 = ema(c[-200:], 20), ema(c[-200:], 50)
+    a = atr(m5)
+    r_now, r_prev = rsi(c), rsi(c[:-1])
+    out = []
+    if last["c"] > max(b["h"] for b in prior):
+        out.append("2시간 고점 돌파")
+    if last["c"] < min(b["l"] for b in prior):
+        out.append("2시간 저점 이탈")
+    if r_now >= 72 > r_prev:
+        out.append("RSI 과매수 진입")
+    if r_now <= 28 < r_prev:
+        out.append("RSI 과매도 진입")
+    if (e20[-1] - e50[-1]) * (e20[-2] - e50[-2]) < 0:
+        out.append("EMA20·50 교차(" + ("위로" if e20[-1] > e50[-1] else "아래로") + ")")
+    if e20[-1] > e50[-1] and last["l"] <= e20[-1] < last["c"] and prev["c"] > e20[-2]:
+        out.append("상승 추세 EMA20 눌림")
+    if e20[-1] < e50[-1] and last["h"] >= e20[-1] > last["c"] and prev["c"] < e20[-2]:
+        out.append("하락 추세 EMA20 반등")
+    if a > 0 and last["h"] - last["l"] >= 2.5 * a:
+        out.append("큰 봉(ATR 2.5배 이상)")
+    return out
+
+
+@dataclass
+class Plan:
+    side: str          # long | short
+    entry: float
+    stop: float
+    target: float
+    risk: float        # price distance entry -> stop
+    reward: float
+
+
+def check_plan(answer: Mapping[str, Any], *, bid: float, ask: float, atr_m5: float, min_stop: float, digits: int = 2) -> Plan:
+    """The model's plan, or ``Refused`` with the reason. Code decides what is acceptable, not the model."""
+
+    side = str(answer.get("action") or "").lower()
+    if side not in ("long", "short"):
+        raise Refused("진입 아님")
+    try:
+        stop, target = round(float(answer["stop"]), digits), round(float(answer["target"]), digits)
+    except (KeyError, TypeError, ValueError):
+        raise Refused("손절가·목표가가 숫자로 오지 않음") from None
+    entry = ask if side == "long" else bid
+    risk = entry - stop if side == "long" else stop - entry
+    reward = target - entry if side == "long" else entry - target
+    if risk <= 0 or reward <= 0:
+        raise Refused("손절가나 목표가가 진입 방향과 반대편에 있음")
+    floor = max(0.5 * atr_m5, 3 * (ask - bid), min_stop)
+    if risk < floor:
+        raise Refused(f"손절 폭 {risk:.2f}이 최소 {floor:.2f}보다 좁음")
+    if risk > 6 * atr_m5:
+        raise Refused(f"손절 폭 {risk:.2f}이 ATR 6배({6 * atr_m5:.2f})보다 넓음")
+    if reward < 0.8 * risk or reward > 6 * risk:
+        raise Refused(f"목표/손절 비율 {reward / risk:.2f}가 0.8~6 밖")
+    return Plan(side, round(entry, digits), stop, target, round(risk, digits), round(reward, digits))
+
+
+def excursions(side: str, entry: float, risk: float, path: Sequence[Mapping[str, float]]) -> dict[str, float | None]:
+    """Best and worst move during the trade, in R, from one-minute bars."""
+
+    if not path or risk <= 0:
+        return {"mfe_r": None, "mae_r": None}
+    if side == "long":
+        best, worst = max(b["h"] for b in path) - entry, entry - min(b["l"] for b in path)
+    else:
+        best, worst = entry - min(b["l"] for b in path), max(b["h"] for b in path) - entry
+    return {"mfe_r": round(best / risk, 2), "mae_r": round(worst / risk, 2)}
+
+
+def record_by(trades: Sequence[Mapping[str, Any]], key: str) -> dict[str, dict[str, Any]]:
+    """Closed trades grouped by ``key``: count, wins, total and average R. Computed here, never by a model."""
+
+    out: dict[str, dict[str, Any]] = {}
+    for t in trades:
+        res = t.get("result") or {}
+        if res.get("r") is None:
+            continue
+        k = str(t.get(key) or (t.get("decision") or {}).get(key) or "?")
+        g = out.setdefault(k, {"n": 0, "wins": 0, "total_r": 0.0})
+        g["n"] += 1
+        g["wins"] += int(res["r"] > 0)
+        g["total_r"] = round(g["total_r"] + res["r"], 2)
+    for g in out.values():
+        g["avg_r"] = round(g["total_r"] / g["n"], 2)
+    return out
+
+
+# --------------------------------------------------------------------------
+# files
+# --------------------------------------------------------------------------
+def trade_path(tid: str) -> Path:
+    return data_dir() / "trades" / f"{tid}.json"
+
+
+def save_trade(t: Mapping[str, Any]) -> None:
+    p = trade_path(t["id"])
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(t, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def load_trades() -> list[dict[str, Any]]:
+    out = []
+    for p in sorted((data_dir() / "trades").glob("*.json")):
+        try:
+            out.append(json.loads(p.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            continue
+    return sorted(out, key=lambda t: t.get("opened_at") or "")
+
+
+def append_jsonl(name: str, row: Mapping[str, Any]) -> None:
+    with open(data_dir() / name, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def read_jsonl(name: str) -> list[dict[str, Any]]:
+    p = data_dir() / name
+    if not p.exists():
+        return []
+    rows = []
+    for line in p.read_text(encoding="utf-8").splitlines():
+        try:
+            rows.append(json.loads(line))
+        except ValueError:
+            continue
+    return rows
+
+
+def log(msg: str) -> None:
+    line = f"{datetime.now(KST).strftime('%m-%d %H:%M:%S')} {msg}"
+    print(line, flush=True)
+    with open(data_dir() / "engine.log", "a", encoding="utf-8") as fh:
+        fh.write(line + "\n")
+
+
+def rulebook() -> list[str]:
+    p = data_dir() / "rulebook.json"
+    if not p.exists():
+        return []
+    try:
+        return list(json.loads(p.read_text(encoding="utf-8")).get("rules") or [])[:MAX_RULES]
+    except (OSError, ValueError):
+        return []
+
+
+# --------------------------------------------------------------------------
+# models (paid, capped per KST day)
+# --------------------------------------------------------------------------
+def spent_today() -> float:
+    day = kst_day()
+    return round(sum(float(r.get("usd") or 0) for r in read_jsonl("costs.jsonl") if r.get("day") == day), 6)
+
+
+def default_chat(spec: str) -> Callable[[str, str], Any]:
+    from .opinion import _chat  # also registers the model prices
+
+    provider, _, model = spec.partition(":")
+    return _chat(provider, model)
+
+
+def ask_json(role: str, spec: str, system: str, user: str, *, max_out: int, chat: Callable[[str, str], Any] | None = None) -> dict[str, Any] | None:
+    """One model call that must answer JSON. Refuses before calling when the day's cap would be passed."""
+
+    from .opinion import DEFAULT_PRICES  # noqa: F401  (price table update)
+    from .review import FALLBACK_PRICE, cost_of, parse_json, prices
+
+    model = spec.partition(":")[2]
+    pin, pout = prices().get(model, FALLBACK_PRICE)
+    estimate = ((len(system) + len(user)) / 1.2 * pin + max_out * pout) / 1_000_000
+    left = cap_usd() - spent_today()
+    if estimate > left:
+        log(f"예산: {role} 호출 생략 (예상 ${estimate:.3f}, 오늘 남은 ${left:.3f})")
+        return None
+    try:
+        reply = (chat or default_chat(spec))(system, user)
+    except Exception as exc:  # noqa: BLE001 - a provider failure skips this call only
+        log(f"{role} 호출 실패: {exc.__class__.__name__}: {str(exc)[:200]}")
+        return None
+    usd = cost_of(model, reply.input_tokens, reply.output_tokens)
+    append_jsonl("costs.jsonl", {"at": now_iso(), "day": kst_day(), "role": role, "model": spec, "in": reply.input_tokens, "out": reply.output_tokens, "usd": usd})
+    parsed = parse_json(reply.text)
+    if not isinstance(parsed, dict):
+        log(f"{role}: JSON이 아닌 응답 ({reply.text[:120]!r})")
+        return None
+    return parsed
+
+
+DECIDE_SYSTEM = """당신은 금(XAUUSD) 단기 매매를 배우는 AI 트레이더입니다. 지금은 모의계좌이고, 목표는 당장의 수익이 아니라 '왜 들어갔고 왜 이기고 졌는지'가 남는 거래 기록을 쌓아 스스로 나아지는 것입니다.
+- 주어진 숫자만 근거로 판단합니다. 뉴스나 숫자에 없는 사실을 지어내지 않습니다.
+- 수량은 코드가 고정합니다. 당신은 방향(long/short/wait), 손절가, 목표가, 이유만 정합니다.
+- 손절가는 이 판단이 틀렸다고 볼 가격(직전 구조 바깥)에 둡니다. 목표가는 현실적으로 닿을 수 있는 곳에 둡니다.
+- 당신의 규칙집과 지금까지 기록을 읽고 따릅니다. 기록이 나쁜 셋업은 피하거나 조건을 좁힙니다.
+- 학습 단계라 셋업이 그럴듯하면 들어가 보는 것도 괜찮습니다. 확신이 없으면 wait.
+JSON 하나만 답합니다."""
+
+DECIDE_USER = """[지금 상태 — 코드가 계산한 숫자]
+{state}
+
+[이번에 질문하는 이유(트리거)]
+{triggers}
+
+[내 규칙집]
+{rules}
+
+[내 기록 — 셋업별, 코드 계산]
+{record}
+
+[최근 거래 5개]
+{recent}
+
+다음 JSON으로만 답하세요:
+{{"action": "long|short|wait", "setup": "셋업 이름(짧게, 같은 셋업은 같은 이름)", "reason": "왜 이 판단인지 한국어 2~3문장", "stop": 숫자 또는 null, "target": 숫자 또는 null, "expect": "맞다면 다음 1~2시간에 보여야 할 것", "wrong_if": "이렇게 되면 틀린 것"}}"""
+
+REVIEW_SYSTEM = """당신은 자기 거래를 복기하는 AI 트레이더입니다. 결과 숫자는 코드가 계산했으니 그대로 쓰고, 새 숫자를 만들지 않습니다. 결과(이김/짐)와 과정(판단이 좋았나)을 구분합니다: 좋은 판단도 질 수 있고 나쁜 판단도 이길 수 있습니다. JSON 하나만 답합니다."""
+
+REVIEW_USER = """[진입할 때 상태]
+{state}
+
+[진입할 때 내 판단]
+{decision}
+
+[결과 — 코드 계산]
+{result}
+
+[보유 중 5분봉 종가]
+{path}
+
+다음 JSON으로만 답하세요:
+{{"process": "좋음|나쁨|애매", "why_entered": "왜 들어갔는지 한 문장", "why_result": "왜 이 결과가 났는지 2~3문장", "lesson": "다음 판단에 쓸 규칙 한 줄", "setup_verdict": "유지|조건 좁히기|버리기"}}"""
+
+RULEBOOK_SYSTEM = """당신은 자기 매매 규칙집을 고쳐 쓰는 AI 트레이더입니다. 기록 숫자는 코드가 계산한 것이니 믿고 씁니다. 표본이 적은 셋업(5회 미만)은 단정하지 말고 '관찰 중'으로 둡니다. 규칙은 최대 {n}개, 각 한 줄, 구체적으로(언제 들어가고 언제 피하는지). JSON 하나만 답합니다."""
+
+RULEBOOK_USER = """[지금 규칙집]
+{rules}
+
+[셋업별 기록]
+{by_setup}
+
+[세션별 기록]
+{by_session}
+
+[방향별 기록]
+{by_side}
+
+[최근 복기 교훈(새것부터)]
+{lessons}
+
+다음 JSON으로만 답하세요:
+{{"rules": ["규칙1", "..."], "changed": "무엇을 왜 바꿨는지 2문장"}}"""
+
+
+# --------------------------------------------------------------------------
+# the demo terminal and its safety gate
+# --------------------------------------------------------------------------
+def _norm(p: str) -> str:
+    return os.path.normcase(os.path.normpath(p or ""))
+
+
+def check_demo(mt5: Any) -> dict[str, Any]:
+    """Raise ``Refused`` unless the attached terminal is the demo install and MT5 reports a demo account."""
+
+    term = mt5.terminal_info()
+    acct = mt5.account_info()
+    if term is None or acct is None:
+        raise Refused("MT5 계좌 정보를 읽지 못함(모의 MT5가 켜져 있고 로그인돼 있어야 함)")
+    want = _norm(os.path.dirname(demo_path()))
+    if _norm(getattr(term, "path", "")) != want:
+        raise Refused(f"붙은 MT5가 모의용이 아님: {getattr(term, 'path', '?')}")
+    if int(acct.trade_mode) != int(getattr(mt5, "ACCOUNT_TRADE_MODE_DEMO", 0)):
+        raise Refused("계좌가 모의계좌(DEMO)가 아님 — 주문하지 않음")
+    if "demo" not in str(acct.server).lower():
+        raise Refused(f"서버 이름에 Demo가 없음: {acct.server}")
+    return {"server": acct.server, "balance": float(acct.balance), "equity": float(acct.equity),
+            "algo_allowed": bool(getattr(term, "trade_allowed", False)), "connected": bool(getattr(term, "connected", False))}
+
+
+def connect(mt5: Any) -> dict[str, Any]:
+    path = demo_path()
+    if not os.path.exists(path):
+        raise Refused(f"모의 MT5 실행 파일이 없음: {path}")
+    if not mt5.initialize(path=path):
+        raise Refused(f"모의 MT5에 연결하지 못함: {mt5.last_error()}")
+    try:
+        return check_demo(mt5)
+    except Refused:
+        mt5.shutdown()
+        raise
+
+
+def _bars(rates: Any, to_utc: Callable[[int], int] | None = None) -> list[dict[str, float]]:
+    out = []
+    for r in rates if rates is not None else ():
+        t = int(r["time"])
+        out.append({"t": to_utc(t) if to_utc else t, "st": t, "o": float(r["open"]), "h": float(r["high"]), "l": float(r["low"]), "c": float(r["close"])})
+    return out
+
+
+def filling(mt5: Any, info: Any) -> int:
+    mode = int(getattr(info, "filling_mode", 0) or 0)
+    if mode & 1:
+        return mt5.ORDER_FILLING_FOK
+    if mode & 2:
+        return mt5.ORDER_FILLING_IOC
+    return mt5.ORDER_FILLING_RETURN
+
+
+# --------------------------------------------------------------------------
+# the engine
+# --------------------------------------------------------------------------
+class Engine:
+    def __init__(self, mt5: Any, *, dry_run: bool = False, decider: str | None = None, reviewer: str | None = None,
+                 chat: Callable[[str], Callable[[str, str], Any]] | None = None):
+        self.mt5 = mt5
+        self.dry_run = dry_run
+        self.decider = decider or os.getenv("GOLDLAB_DEMO_DECIDER") or DEFAULT_DECIDER
+        self.reviewer = reviewer or os.getenv("GOLDLAB_DEMO_REVIEWER") or DEFAULT_REVIEWER
+        self.chat = chat
+        self.last_bar = 0
+        self.connected = False
+
+    # -- helpers
+    def _chat(self, spec: str) -> Callable[[str, str], Any] | None:
+        return self.chat(spec) if self.chat else None
+
+    def to_utc(self, server_epoch: int) -> int:
+        from .mt5_live import to_utc
+
+        return to_utc(server_epoch)
+
+    def ensure(self) -> dict[str, Any]:
+        if not self.connected:
+            info = connect(self.mt5)
+            self.connected = True
+            log(f"모의 MT5 연결: {info['server']} · 잔고 {info['balance']:,.2f} · 알고 매매 {'켜짐' if info['algo_allowed'] else '꺼짐'}")
+            if not self.mt5.symbol_select(SYMBOL, True):
+                raise Refused(f"종목 {SYMBOL} 없음")
+            return info
+        return check_demo(self.mt5)
+
+    def our_positions(self) -> list[Any]:
+        return [p for p in (self.mt5.positions_get(symbol=SYMBOL) or ()) if int(p.magic) == MAGIC]
+
+    def day_counts(self, trades: Sequence[Mapping[str, Any]]) -> tuple[int, int]:
+        day = kst_day()
+        today = [t for t in trades if kst_day(datetime.fromisoformat(t["opened_at"])) == day]
+        losses = sum(1 for t in today if ((t.get("result") or {}).get("usd") or 0) < 0)
+        return len(today), losses
+
+    # -- one pass
+    def step(self) -> None:
+        self.ensure()
+        self.sync_closed()
+        rates = self.mt5.copy_rates_from_pos(SYMBOL, self.mt5.TIMEFRAME_M5, 0, 301)
+        if rates is None or len(rates) < 301:
+            return
+        m5 = _bars(rates, self.to_utc)[:-1]           # drop the forming bar
+        if m5[-1]["st"] == self.last_bar:
+            return
+        self.last_bar = m5[-1]["st"]
+        tick = self.mt5.symbol_info_tick(SYMBOL)
+        if tick is None or time.time() - self.to_utc(int(tick.time)) > 180:
+            return                                    # market shut: nothing to decide
+        fired = triggers(m5)
+        if not fired:
+            return
+        self.consider(m5, tick, fired)
+
+    def consider(self, m5: list[dict[str, float]], tick: Any, fired: list[str], *, force: bool = False) -> dict[str, Any] | None:
+        trades = load_trades()
+        asks = [r for r in read_jsonl("decisions.jsonl") if r.get("day") == kst_day()]
+        n_today, losses = self.day_counts(trades)
+        why_not = None
+        if (self.mt5.positions_get(symbol=SYMBOL) or ()) or any(t.get("status") in ("open", "sending") for t in trades):
+            why_not = "이미 포지션 있음"
+        elif n_today >= MAX_TRADES_PER_DAY:
+            why_not = f"오늘 거래 {n_today}회로 상한"
+        elif losses >= MAX_LOSSES_PER_DAY:
+            why_not = f"오늘 손실 {losses}회로 상한"
+        elif not self.dry_run and not bool(getattr(self.mt5.terminal_info(), "trade_allowed", False)):
+            why_not = "모의 MT5의 「알고 매매」가 꺼져 있음(주문이 거절되므로 모델도 부르지 않음)"
+        elif len(asks) >= MAX_ASKS_PER_DAY:
+            why_not = "오늘 질문 횟수 상한"
+        elif not force and asks and datetime.now(timezone.utc) - datetime.fromisoformat(asks[-1]["at"]) < timedelta(minutes=ASK_COOLDOWN_MINUTES):
+            why_not = "직전 질문 후 15분 안"
+        if why_not:
+            log(f"트리거 {', '.join(fired)} → 질문 안 함: {why_not}")
+            return None
+        info = self.mt5.symbol_info(SYMBOL)
+        digits = int(getattr(info, "digits", 2) or 2)
+        h1 = _bars(self.mt5.copy_rates_from_pos(SYMBOL, self.mt5.TIMEFRAME_H1, 1, 60), self.to_utc)
+        state = features(m5, h1, bid=float(tick.bid), ask=float(tick.ask), digits=digits)
+        closed = [t for t in trades if t.get("result")]
+        recent = [{"side": t["plan"]["side"], "setup": t["decision"].get("setup"), "r": t["result"].get("r"), "lesson": (t.get("review") or {}).get("lesson")}
+                  for t in closed[-5:]]
+        rules = rulebook()
+        user = DECIDE_USER.format(
+            state=json.dumps(state, ensure_ascii=False), triggers=", ".join(fired),
+            rules="\n".join(f"- {r}" for r in rules) or "(아직 없음 — 첫 거래들)",
+            record=json.dumps(record_by(closed, "setup"), ensure_ascii=False) or "{}",
+            recent=json.dumps(recent, ensure_ascii=False))
+        answer = ask_json("decider", self.decider, DECIDE_SYSTEM, user, max_out=900, chat=self._chat(self.decider))
+        row = {"at": now_iso(), "day": kst_day(), "bar": state["bar_time_utc"], "triggers": fired, "price": state["close"], "answer": answer, "dry_run": self.dry_run}
+        if not answer:
+            append_jsonl("decisions.jsonl", {**row, "outcome": "no_answer"})
+            return None
+        try:
+            stops_level = float(getattr(info, "trade_stops_level", 0) or 0) * float(getattr(info, "point", 0.01) or 0.01)
+            plan = check_plan(answer, bid=float(tick.bid), ask=float(tick.ask), atr_m5=state["atr14_m5"], min_stop=stops_level, digits=digits)
+        except Refused as exc:
+            append_jsonl("decisions.jsonl", {**row, "outcome": "wait" if str(answer.get("action")).lower() == "wait" else f"refused: {exc}"})
+            log(f"판단: {answer.get('action')} [{answer.get('setup')}] — {exc if str(answer.get('action')).lower() != 'wait' else answer.get('reason')}")
+            return None
+        append_jsonl("decisions.jsonl", {**row, "outcome": "enter"})
+        return self.enter(plan, answer, state, fired, info)
+
+    def enter(self, plan: Plan, answer: Mapping[str, Any], state: Mapping[str, Any], fired: list[str], info: Any) -> dict[str, Any] | None:
+        mt5 = self.mt5
+        check_demo(mt5)                                # once more, right before the order
+        if mt5.positions_get(symbol=SYMBOL):
+            raise Refused("이미 포지션 있음")
+        tid = datetime.now(KST).strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]
+        trade = {"id": tid, "status": "sending", "opened_at": now_iso(), "symbol": SYMBOL, "lots": lots(),
+                 "session": state["session"], "setup": answer.get("setup"), "triggers": fired,
+                 "plan": plan.__dict__, "decision": dict(answer), "state": dict(state), "decider": self.decider}
+        tick = mt5.symbol_info_tick(SYMBOL)
+        price = float(tick.ask if plan.side == "long" else tick.bid)
+        req = {"action": mt5.TRADE_ACTION_DEAL, "symbol": SYMBOL, "volume": lots(),
+               "type": mt5.ORDER_TYPE_BUY if plan.side == "long" else mt5.ORDER_TYPE_SELL,
+               "price": price, "sl": plan.stop, "tp": plan.target, "deviation": 30, "magic": MAGIC,
+               "comment": f"GL-AI {tid[-4:]}", "type_time": mt5.ORDER_TIME_GTC, "type_filling": filling(mt5, info)}
+        if self.dry_run:
+            chk = mt5.order_check(req)
+            log(f"[연습] {plan.side} {lots()}랏 @{price} 손절 {plan.stop} 목표 {plan.target} · 점검 {getattr(chk, 'retcode', None)} {getattr(chk, 'comment', '')}")
+            return trade
+        save_trade(trade)
+        res = mt5.order_send(req)
+        code = getattr(res, "retcode", None)
+        if code not in (mt5.TRADE_RETCODE_DONE, mt5.TRADE_RETCODE_PLACED):
+            trade.update(status="failed", error=f"{code} {getattr(res, 'comment', '')} {mt5.last_error()}")
+            save_trade(trade)
+            log(f"주문 실패: {trade['error']}" + (" — 모의 MT5의 「알고 매매」 버튼을 켜 주세요" if code == 10027 else ""))
+            return None
+        time.sleep(1.0)
+        mine = sorted(self.our_positions(), key=lambda p: int(p.time_msc), reverse=True)
+        pos = mine[0] if mine else None
+        trade.update(status="open", position_id=int(pos.ticket) if pos else int(getattr(res, "order", 0) or 0),
+                     fill=float(pos.price_open) if pos else float(getattr(res, "price", price) or price))
+        save_trade(trade)
+        log(f"진입: {plan.side} {lots()}랏 @{trade['fill']} 손절 {plan.stop} 목표 {plan.target} [{answer.get('setup')}] — {answer.get('reason')}")
+        return trade
+
+    # -- closing, review, rulebook
+    def sync_closed(self) -> None:
+        open_ids = {int(p.ticket) for p in self.our_positions()}
+        for t in load_trades():
+            if t.get("status") == "sending" and not open_ids:
+                t["status"] = "failed"
+                t["error"] = "주문 결과를 기록하지 못함(재시작)"
+                save_trade(t)
+            if t.get("status") != "open" or int(t.get("position_id") or 0) in open_ids:
+                continue
+            res = self.close_info(t)
+            if res is None:
+                continue
+            t.update(status="closed", closed_at=now_iso(), result=res)
+            save_trade(t)
+            log(f"청산: {t['plan']['side']} [{t.get('setup')}] {res['exit_reason']} · {res['usd']:+.2f}$ · {res.get('r') or 0:+.2f}R · {res['minutes']}분")
+            self.review(t)
+        self.maybe_rulebook()
+        write_report()
+
+    def close_info(self, t: Mapping[str, Any]) -> dict[str, Any] | None:
+        mt5 = self.mt5
+        deals = list(mt5.history_deals_get(position=int(t["position_id"])) or ())
+        outs = [d for d in deals if int(d.entry) in (1, 3)]          # OUT or OUT_BY
+        ins = [d for d in deals if int(d.entry) == 0]
+        if not outs:
+            return None
+        last = max(outs, key=lambda d: int(d.time))
+        first = min(ins, key=lambda d: int(d.time)) if ins else None
+        usd = round(sum(float(d.profit) + float(d.swap) + float(d.commission) + float(getattr(d, "fee", 0) or 0) for d in deals), 2)
+        plan = t["plan"]
+        entry = float(first.price) if first else float(t.get("fill") or plan["entry"])
+        exit_px = float(last.price)
+        risk = abs(entry - plan["stop"]) or plan["risk"]
+        move = exit_px - entry if plan["side"] == "long" else entry - exit_px
+        reason = {getattr(mt5, "DEAL_REASON_SL", 4): "손절", getattr(mt5, "DEAL_REASON_TP", 5): "목표 도달",
+                  getattr(mt5, "DEAL_REASON_SO", 6): "강제청산"}.get(int(last.reason), "직접·기타 청산")
+        t0, t1 = int(first.time) if first else int(last.time), int(last.time)
+        path = _bars(mt5.copy_rates_range(SYMBOL, mt5.TIMEFRAME_M1, datetime.fromtimestamp(t0, timezone.utc), datetime.fromtimestamp(t1 + 60, timezone.utc)))
+        m5 = _bars(mt5.copy_rates_range(SYMBOL, mt5.TIMEFRAME_M5, datetime.fromtimestamp(t0, timezone.utc), datetime.fromtimestamp(t1 + 300, timezone.utc)))
+        return {"entry": entry, "exit": exit_px, "exit_reason": reason, "usd": usd, "r": round(move / risk, 2) if risk else None,
+                "minutes": round((t1 - t0) / 60), **excursions(plan["side"], entry, risk, path),
+                "path_m5_close": [round(b["c"], 2) for b in m5][:60]}
+
+    def review(self, t: dict[str, Any]) -> None:
+        res = dict(t["result"])
+        path = res.pop("path_m5_close", [])
+        user = REVIEW_USER.format(state=json.dumps(t["state"], ensure_ascii=False),
+                                  decision=json.dumps({k: t["decision"].get(k) for k in ("action", "setup", "reason", "stop", "target", "expect", "wrong_if")}, ensure_ascii=False),
+                                  result=json.dumps(res, ensure_ascii=False), path=json.dumps(path))
+        out = ask_json("reviewer", self.reviewer, REVIEW_SYSTEM, user, max_out=1500, chat=self._chat(self.reviewer))
+        if out:
+            t["review"] = out
+            t["reviewed_at"] = now_iso()
+            save_trade(t)
+            log(f"복기: {out.get('process')} · {out.get('lesson')}")
+
+    def maybe_rulebook(self, *, force: bool = False) -> None:
+        trades = [t for t in load_trades() if t.get("review")]
+        p = data_dir() / "rulebook.json"
+        done = 0
+        if p.exists():
+            try:
+                done = int(json.loads(p.read_text(encoding="utf-8")).get("reviews_used") or 0)
+            except (OSError, ValueError):
+                done = 0
+        if not trades or (not force and len(trades) - done < RULEBOOK_EVERY):
+            return
+        closed = [t for t in load_trades() if t.get("result")]
+        lessons = [f"[{t.get('setup')}, {t['result'].get('r') or 0:+.2f}R, 과정 {t['review'].get('process')}] {t['review'].get('lesson')}" for t in reversed(trades[-20:])]
+        user = RULEBOOK_USER.format(rules="\n".join(f"- {r}" for r in rulebook()) or "(없음)",
+                                    by_setup=json.dumps(record_by(closed, "setup"), ensure_ascii=False),
+                                    by_session=json.dumps(record_by(closed, "session"), ensure_ascii=False),
+                                    by_side=json.dumps(record_by([{**t, "side": t["plan"]["side"]} for t in closed], "side"), ensure_ascii=False),
+                                    lessons="\n".join(lessons))
+        out = ask_json("rulebook", self.reviewer, RULEBOOK_SYSTEM.format(n=MAX_RULES), user, max_out=2000, chat=self._chat(self.reviewer))
+        if not out or not isinstance(out.get("rules"), list):
+            return
+        old = rulebook()
+        book = {"rules": [str(r) for r in out["rules"]][:MAX_RULES], "changed": out.get("changed"), "updated_at": now_iso(), "reviews_used": len(trades)}
+        p.write_text(json.dumps(book, ensure_ascii=False, indent=1), encoding="utf-8")
+        append_jsonl("rulebook-history.jsonl", {"at": now_iso(), "old": old, **book})
+        log(f"규칙집 갱신({len(book['rules'])}개): {book.get('changed')}")
+
+
+# --------------------------------------------------------------------------
+# the Korean report the operator reads
+# --------------------------------------------------------------------------
+def write_report() -> Path:
+    trades = load_trades()
+    closed = [t for t in trades if t.get("result")]
+    book = rulebook()
+    lines = ["# 모의계좌 AI 매매 기록", "",
+             f"갱신 {datetime.now(KST).strftime('%Y-%m-%d %H:%M')} KST · 모의계좌 전용 · 오늘 모델 비용 ${spent_today():.3f} / ${cap_usd():.2f}", ""]
+    open_ = [t for t in trades if t.get("status") == "open"]
+    if open_:
+        t = open_[0]
+        lines += ["## 지금 열린 거래", "", f"- {t['plan']['side']} {t['lots']}랏 @{t.get('fill')} · 손절 {t['plan']['stop']} · 목표 {t['plan']['target']} · [{t.get('setup')}]",
+                  f"- 들어간 이유: {t['decision'].get('reason')}", ""]
+    lines += ["## 지금 규칙집", ""] + ([f"{i}. {r}" for i, r in enumerate(book, 1)] or ["(아직 없음 — 복기 5건이 쌓이면 처음 씁니다)"]) + [""]
+    rec = record_by(closed, "setup")
+    if rec:
+        lines += ["## 셋업별 기록 (코드 계산)", ""] + [f"- {k}: {g['n']}회 · 합계 {g['total_r']:+.2f}R · 평균 {g['avg_r']:+.2f}R" for k, g in sorted(rec.items(), key=lambda kv: -kv[1]['n'])] + [""]
+    lines += ["## 거래별 복기 (새것부터)", ""]
+    for t in reversed(closed[-50:]):
+        res, rv, d = t["result"], t.get("review") or {}, t["decision"]
+        lines += [f"### {t['opened_at'][:16].replace('T', ' ')} UTC · {t['plan']['side']} · [{t.get('setup')}] · {res['exit_reason']} {res['usd']:+.2f}$ ({res.get('r') or 0:+.2f}R, {res['minutes']}분)", "",
+                  f"- 진입 {res['entry']} → 청산 {res['exit']} · 손절 {t['plan']['stop']} · 목표 {t['plan']['target']} · 최대 유리 {res.get('mfe_r')}R / 최대 불리 {res.get('mae_r')}R",
+                  f"- 왜 들어갔나: {d.get('reason')}",
+                  f"- 왜 이 결과: {rv.get('why_result') or '(복기 전)'}",
+                  f"- 과정 판정: {rv.get('process') or '-'} · 셋업: {rv.get('setup_verdict') or '-'}",
+                  f"- 교훈: {rv.get('lesson') or '-'}", ""]
+    p = data_dir() / "report.md"
+    p.write_text("\n".join(lines), encoding="utf-8")
+    return p
+
+
+# --------------------------------------------------------------------------
+# command line
+# --------------------------------------------------------------------------
+def main(argv: Sequence[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="goldlab.demo_trader", description="모의계좌 AI 매매 엔진")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run", help="계속 돌기")
+    r.add_argument("--every", type=float, default=10.0)
+    r.add_argument("--dry-run", action="store_true", help="주문 대신 order_check만")
+    r.add_argument("--heartbeat")
+    a = sub.add_parser("ask-now", help="트리거 없이 지금 한 번 판단 받기")
+    a.add_argument("--dry-run", action="store_true")
+    sub.add_parser("check", help="모의 MT5 연결과 안전 점검만")
+    sub.add_parser("report", help="보고서 다시 쓰기")
+    sub.add_parser("rulebook", help="규칙집 지금 다시 쓰기")
+    args = ap.parse_args(argv)
+
+    if args.cmd == "report":
+        print(write_report())
+        return 0
+    import MetaTrader5 as mt5
+
+    eng = Engine(mt5, dry_run=getattr(args, "dry_run", False))
+    try:
+        if args.cmd == "check":
+            info = eng.ensure()
+            tick = mt5.symbol_info_tick(SYMBOL)
+            print(json.dumps({**info, "symbol": SYMBOL, "bid": tick.bid if tick else None, "ask": tick.ask if tick else None,
+                              "our_positions": len(eng.our_positions()), "spent_today": spent_today(), "cap": cap_usd()}, ensure_ascii=False))
+            return 0
+        if args.cmd == "rulebook":
+            eng.ensure()
+            eng.maybe_rulebook(force=True)
+            return 0
+        if args.cmd == "ask-now":
+            eng.ensure()
+            eng.sync_closed()
+            m5 = _bars(mt5.copy_rates_from_pos(SYMBOL, mt5.TIMEFRAME_M5, 0, 301), eng.to_utc)[:-1]
+            eng.consider(m5, mt5.symbol_info_tick(SYMBOL), triggers(m5) or ["수동 질문(트리거 없음)"], force=True)
+            return 0
+        log(f"엔진 시작 ({'연습' if eng.dry_run else '모의 주문'}) · 판단 {eng.decider} · 복기 {eng.reviewer} · 하루 ${cap_usd():.2f} · {lots()}랏")
+        while True:
+            started = time.monotonic()
+            try:
+                eng.step()
+            except Refused as exc:
+                log(f"안전 점검 거부: {exc}")
+                try:
+                    mt5.shutdown()
+                except Exception:  # noqa: BLE001
+                    pass
+                eng.connected = False
+                time.sleep(60)
+            except Exception as exc:  # noqa: BLE001 - reconnect next pass
+                log(f"오류: {exc.__class__.__name__}: {exc}")
+                try:
+                    mt5.shutdown()
+                except Exception:  # noqa: BLE001
+                    pass
+                eng.connected = False
+                time.sleep(20)
+            if args.heartbeat:
+                Path(args.heartbeat).write_text(now_iso(), encoding="ascii")
+            time.sleep(max(1.0, args.every - (time.monotonic() - started)))
+    finally:
+        try:
+            mt5.shutdown()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
