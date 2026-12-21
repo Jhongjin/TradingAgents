@@ -160,32 +160,14 @@ def features(m5: Sequence[Mapping[str, float]], h1: Sequence[Mapping[str, float]
 
 
 def triggers(m5: Sequence[Mapping[str, float]]) -> list[str]:
-    """Moments worth asking about, on the last closed bar. Empty list = no model call."""
+    """Moments worth asking about, on the last closed bar. Empty list = no model call.
 
-    c = [b["c"] for b in m5]
-    last, prev = m5[-1], m5[-2]
-    prior = m5[-25:-1]
-    e20, e50 = ema(c[-200:], 20), ema(c[-200:], 50)
-    a = atr(m5)
-    r_now, r_prev = rsi(c), rsi(c[:-1])
-    out = []
-    if last["c"] > max(b["h"] for b in prior):
-        out.append("2시간 고점 돌파")
-    if last["c"] < min(b["l"] for b in prior):
-        out.append("2시간 저점 이탈")
-    if r_now >= 72 > r_prev:
-        out.append("RSI 과매수 진입")
-    if r_now <= 28 < r_prev:
-        out.append("RSI 과매도 진입")
-    if (e20[-1] - e50[-1]) * (e20[-2] - e50[-2]) < 0:
-        out.append("EMA20·50 교차(" + ("위로" if e20[-1] > e50[-1] else "아래로") + ")")
-    if e20[-1] > e50[-1] and last["l"] <= e20[-1] < last["c"] and prev["c"] > e20[-2]:
-        out.append("상승 추세 EMA20 눌림")
-    if e20[-1] < e50[-1] and last["h"] >= e20[-1] > last["c"] and prev["c"] < e20[-2]:
-        out.append("하락 추세 EMA20 반등")
-    if a > 0 and last["h"] - last["l"] >= 2.5 * a:
-        out.append("큰 봉(ATR 2.5배 이상)")
-    return out
+    The same function the market study replays over history (``demo_knowledge.triggers_at``),
+    so live triggers and studied triggers are the same thing."""
+
+    from .demo_knowledge import series, triggers_at
+
+    return triggers_at(m5, series(m5), len(m5) - 1)
 
 
 @dataclass
@@ -359,6 +341,8 @@ DECIDE_SYSTEM = """당신은 금(XAUUSD) 단기 매매를 배우는 AI 트레이
 - 수량은 코드가 고정합니다. 당신은 방향(long/short/wait), 손절가, 목표가, 이유만 정합니다.
 - 손절가는 이 판단이 틀렸다고 볼 가격(직전 구조 바깥)에 둡니다. 목표가는 현실적으로 닿을 수 있는 곳에 둡니다.
 - 당신의 규칙집과 지금까지 기록을 읽고 따릅니다. 기록이 나쁜 셋업은 피하거나 조건을 좁힙니다.
+- [내 지식]의 과거 연구는 같은 트리거를 1년 치 데이터로 재생한 결과입니다. '기준 대비'가 아무 때나 들어갔을 때보다 나은지, 앞/뒤 절반이 같은 부호(안정)인지 봅니다. 연구가 불리하다고 말하는 쪽으로 들어가려면 그 이유를 reason에 씁니다.
+- 열린 가설을 검증하는 진입이면 tests에 가설 번호를 적습니다.
 - 학습 단계라 셋업이 그럴듯하면 들어가 보는 것도 괜찮습니다. 확신이 없으면 wait.
 JSON 하나만 답합니다."""
 
@@ -377,8 +361,11 @@ DECIDE_USER = """[지금 상태 — 코드가 계산한 숫자]
 [최근 거래 5개]
 {recent}
 
+[내 지식 — 연구·셋업 페이지·비슷한 거래·가설]
+{knowledge}
+
 다음 JSON으로만 답하세요:
-{{"action": "long|short|wait", "setup": "셋업 이름(짧게, 같은 셋업은 같은 이름)", "reason": "왜 이 판단인지 한국어 2~3문장", "stop": 숫자 또는 null, "target": 숫자 또는 null, "expect": "맞다면 다음 1~2시간에 보여야 할 것", "wrong_if": "이렇게 되면 틀린 것"}}"""
+{{"action": "long|short|wait", "setup": "셋업 이름(짧게, 같은 셋업은 같은 이름)", "reason": "왜 이 판단인지 한국어 2~3문장", "stop": 숫자 또는 null, "target": 숫자 또는 null, "expect": "맞다면 다음 1~2시간에 보여야 할 것", "wrong_if": "이렇게 되면 틀린 것", "tests": "검증하는 가설 번호 또는 null"}}"""
 
 REVIEW_SYSTEM = """당신은 자기 거래를 복기하는 AI 트레이더입니다. 결과 숫자는 코드가 계산했으니 그대로 쓰고, 새 숫자를 만들지 않습니다. 결과(이김/짐)와 과정(판단이 좋았나)을 구분합니다: 좋은 판단도 질 수 있고 나쁜 판단도 이길 수 있습니다. JSON 하나만 답합니다."""
 
@@ -396,27 +383,6 @@ REVIEW_USER = """[진입할 때 상태]
 
 다음 JSON으로만 답하세요:
 {{"process": "좋음|나쁨|애매", "why_entered": "왜 들어갔는지 한 문장", "why_result": "왜 이 결과가 났는지 2~3문장", "lesson": "다음 판단에 쓸 규칙 한 줄", "setup_verdict": "유지|조건 좁히기|버리기"}}"""
-
-RULEBOOK_SYSTEM = """당신은 자기 매매 규칙집을 고쳐 쓰는 AI 트레이더입니다. 기록 숫자는 코드가 계산한 것이니 믿고 씁니다. 표본이 적은 셋업(5회 미만)은 단정하지 말고 '관찰 중'으로 둡니다. 규칙은 최대 {n}개, 각 한 줄, 구체적으로(언제 들어가고 언제 피하는지). JSON 하나만 답합니다."""
-
-RULEBOOK_USER = """[지금 규칙집]
-{rules}
-
-[셋업별 기록]
-{by_setup}
-
-[세션별 기록]
-{by_session}
-
-[방향별 기록]
-{by_side}
-
-[최근 복기 교훈(새것부터)]
-{lessons}
-
-다음 JSON으로만 답하세요:
-{{"rules": ["규칙1", "..."], "changed": "무엇을 왜 바꿨는지 2문장"}}"""
-
 
 # --------------------------------------------------------------------------
 # the demo terminal and its safety gate
@@ -516,9 +482,23 @@ class Engine:
         return len(today), losses
 
     # -- one pass
+    def learn(self) -> None:
+        """Free, code-only learning: shadow-score old events, refresh the market study weekly."""
+
+        from . import demo_knowledge as kb
+
+        try:
+            if kb.update_shadow(self.mt5, SYMBOL):
+                kb.render_wiki()
+            if kb.study_is_stale():
+                kb.run_study(self.mt5, SYMBOL, self.to_utc, log=log)
+        except Exception as exc:  # noqa: BLE001 - learning never stops trading
+            log(f"지식 갱신 오류: {exc.__class__.__name__}: {str(exc)[:200]}")
+
     def step(self) -> None:
         self.ensure()
         self.sync_closed()
+        self.learn()
         rates = self.mt5.copy_rates_from_pos(SYMBOL, self.mt5.TIMEFRAME_M5, 0, 301)
         if rates is None or len(rates) < 301:
             return
@@ -551,6 +531,9 @@ class Engine:
             why_not = "오늘 질문 횟수 상한"
         elif not force and asks and datetime.now(timezone.utc) - datetime.fromisoformat(asks[-1]["at"]) < timedelta(minutes=ASK_COOLDOWN_MINUTES):
             why_not = "직전 질문 후 15분 안"
+        from . import demo_knowledge as kb
+
+        kb.record_event(m5, tick, fired, asked=not why_not, why_not=why_not, dry_run=self.dry_run)
         if why_not:
             log(f"트리거 {', '.join(fired)} → 질문 안 함: {why_not}")
             return None
@@ -566,7 +549,8 @@ class Engine:
             state=json.dumps(state, ensure_ascii=False), triggers=", ".join(fired),
             rules="\n".join(f"- {r}" for r in rules) or "(아직 없음 — 첫 거래들)",
             record=json.dumps(record_by(closed, "setup"), ensure_ascii=False) or "{}",
-            recent=json.dumps(recent, ensure_ascii=False))
+            recent=json.dumps(recent, ensure_ascii=False),
+            knowledge=kb.context(fired, state, closed))
         answer = ask_json("decider", self.decider, DECIDE_SYSTEM, user, max_out=900, chat=self._chat(self.decider))
         row = {"at": now_iso(), "day": kst_day(), "bar": state["bar_time_utc"], "triggers": fired, "price": state["close"], "answer": answer, "dry_run": self.dry_run}
         if not answer:
@@ -674,6 +658,9 @@ class Engine:
             t["reviewed_at"] = now_iso()
             save_trade(t)
             log(f"복기: {out.get('process')} · {out.get('lesson')}")
+            from .demo_knowledge import render_wiki
+
+            render_wiki()
 
     def maybe_rulebook(self, *, force: bool = False) -> None:
         trades = [t for t in load_trades() if t.get("review")]
@@ -684,23 +671,18 @@ class Engine:
                 done = int(json.loads(p.read_text(encoding="utf-8")).get("reviews_used") or 0)
             except (OSError, ValueError):
                 done = 0
-        if not trades or (not force and len(trades) - done < RULEBOOK_EVERY):
+        if not force and (not trades or len(trades) - done < RULEBOOK_EVERY):
             return
-        closed = [t for t in load_trades() if t.get("result")]
-        lessons = [f"[{t.get('setup')}, {t['result'].get('r') or 0:+.2f}R, 과정 {t['review'].get('process')}] {t['review'].get('lesson')}" for t in reversed(trades[-20:])]
-        user = RULEBOOK_USER.format(rules="\n".join(f"- {r}" for r in rulebook()) or "(없음)",
-                                    by_setup=json.dumps(record_by(closed, "setup"), ensure_ascii=False),
-                                    by_session=json.dumps(record_by(closed, "session"), ensure_ascii=False),
-                                    by_side=json.dumps(record_by([{**t, "side": t["plan"]["side"]} for t in closed], "side"), ensure_ascii=False),
-                                    lessons="\n".join(lessons))
-        out = ask_json("rulebook", self.reviewer, RULEBOOK_SYSTEM.format(n=MAX_RULES), user, max_out=2000, chat=self._chat(self.reviewer))
-        if not out or not isinstance(out.get("rules"), list):
-            return
+        # the rulebook is now one part of the wiki: the curator rewrites setups, rules and
+        # hypotheses together, and code keeps only what the evidence supports
+        from .demo_knowledge import curate
+
         old = rulebook()
-        book = {"rules": [str(r) for r in out["rules"]][:MAX_RULES], "changed": out.get("changed"), "updated_at": now_iso(), "reviews_used": len(trades)}
-        p.write_text(json.dumps(book, ensure_ascii=False, indent=1), encoding="utf-8")
-        append_jsonl("rulebook-history.jsonl", {"at": now_iso(), "old": old, **book})
-        log(f"규칙집 갱신({len(book['rules'])}개): {book.get('changed')}")
+        new = curate(load_trades(), model=self.reviewer, log=log,
+                     ask=lambda role, spec, system, user, max_out: ask_json(role, spec, system, user, max_out=max_out, chat=self._chat(spec)))
+        if new:
+            append_jsonl("rulebook-history.jsonl", {"at": now_iso(), "old": old, "rules": [r["text"] for r in new["rules"]], "changed": new["changed"], "cut": new["cut"]})
+            log(f"규칙집 갱신({len(new['rules'])}개): {new.get('changed')}")
 
 
 # --------------------------------------------------------------------------
@@ -749,11 +731,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     a.add_argument("--dry-run", action="store_true")
     sub.add_parser("check", help="모의 MT5 연결과 안전 점검만")
     sub.add_parser("report", help="보고서 다시 쓰기")
-    sub.add_parser("rulebook", help="규칙집 지금 다시 쓰기")
+    sub.add_parser("rulebook", help="위키(셋업·규칙·가설) 지금 다시 쓰기 — 유료 1회")
+    sub.add_parser("study", help="과거 5분봉으로 트리거 연구 다시 하기 — 무료")
+    sub.add_parser("wiki", help="위키 md 다시 만들기 — 무료")
     args = ap.parse_args(argv)
 
     if args.cmd == "report":
         print(write_report())
+        return 0
+    if args.cmd == "wiki":
+        from .demo_knowledge import render_wiki
+
+        print(render_wiki())
         return 0
     import MetaTrader5 as mt5
 
@@ -764,6 +753,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             tick = mt5.symbol_info_tick(SYMBOL)
             print(json.dumps({**info, "symbol": SYMBOL, "bid": tick.bid if tick else None, "ask": tick.ask if tick else None,
                               "our_positions": len(eng.our_positions()), "spent_today": spent_today(), "cap": cap_usd()}, ensure_ascii=False))
+            return 0
+        if args.cmd == "study":
+            from .demo_knowledge import run_study
+
+            eng.ensure()
+            run_study(mt5, SYMBOL, eng.to_utc, log=log)
             return 0
         if args.cmd == "rulebook":
             eng.ensure()
