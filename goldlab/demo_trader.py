@@ -49,8 +49,8 @@ SYMBOL = os.getenv("GOLDLAB_DEMO_SYMBOL") or "XAUUSD"
 # and wiki under its own data dir, and all of them share one cost ledger and so one daily cap
 INSTRUMENTS = {
     "XAUUSD": {"name": "금(XAUUSD)", "spread": 0.30},
-    # 0.01 lot of NAS100 risks ~$0.5-0.9 per R (gold ~$6-12); user raised it 12-22 to ~0.3-0.4% of balance
-    "NAS100": {"name": "나스닥100 지수 CFD(NAS100)", "spread": 0.90, "lots": 0.05},
+    # 0.01 lot of NAS100 risks ~$0.5-0.9 per R; 0.10 puts it at gold's 0.01-lot level (~$5-9, user 12-22)
+    "NAS100": {"name": "나스닥100 지수 CFD(NAS100)", "spread": 0.90, "lots": 0.10, "max_lots": 0.10},
     "BTCUSD": {"name": "비트코인 CFD(BTCUSD)", "spread": 11.3},
 }
 
@@ -99,7 +99,8 @@ def lots(symbol: str | None = None) -> float:
         v = float(os.getenv("GOLDLAB_DEMO_LOTS", str(default)))
     except ValueError:
         v = 0.01
-    return round(min(max(v, 0.01), LOTS_HARD_MAX), 2)
+    cap = (INSTRUMENTS.get(symbol or SYMBOL) or {}).get("max_lots", LOTS_HARD_MAX)
+    return round(min(max(v, 0.01), cap), 2)
 
 
 def cap_usd() -> float:

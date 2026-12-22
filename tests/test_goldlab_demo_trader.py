@@ -135,8 +135,10 @@ def test_lots_are_capped(monkeypatch):
 def test_lots_follow_the_instrument(monkeypatch):
     monkeypatch.delenv("GOLDLAB_DEMO_LOTS", raising=False)
     assert dt.lots("XAUUSD") == 0.01
-    assert dt.lots("NAS100") == 0.05 <= dt.LOTS_HARD_MAX
+    assert dt.lots("NAS100") == 0.10
     assert dt.lots("BTCUSD") == 0.01
+    monkeypatch.setenv("GOLDLAB_DEMO_LOTS", "1")
+    assert dt.lots("NAS100") == 0.10 and dt.lots("XAUUSD") == dt.LOTS_HARD_MAX == 0.05
 
 
 def test_triggers_fire_on_a_breakout():
