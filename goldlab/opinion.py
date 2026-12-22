@@ -56,6 +56,7 @@ DEFAULT_VERIFIER = "google:gemini-4-hydrogen"
 # USD per million tokens (input, output), standard tier, checked 2026-12-16
 DEFAULT_PRICES.update({
     "claude-opus-5-5": (4.0, 20.0),
+    "claude-opus-5-6": (5.0, 25.0),     # 12-22 estimate, price not yet checked: set high so the cap errs safe
     "claude-fable-5-2": (8.0, 40.0),
     "gpt-6.2-sol": (2.0, 10.0),
     "gpt-6.3-astra": (8.0, 40.0),

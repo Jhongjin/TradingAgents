@@ -77,7 +77,7 @@ SHADOW_CURATE_MIN = 10        # new shadow-scored events that justify a rewrite 
 SHADOW_CURATE_HOURS = 12
 DEFAULT_CAP_USD = 2.0
 DEFAULT_DECIDER = "google:gemini-4-hydrogen"
-DEFAULT_REVIEWER = "anthropic:claude-opus-5-5"
+DEFAULT_REVIEWER = "anthropic:claude-opus-5-6"
 MAX_RULES = 10
 
 
