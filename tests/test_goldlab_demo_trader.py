@@ -132,6 +132,13 @@ def test_lots_are_capped(monkeypatch):
     assert dt.lots() == dt.LOTS_HARD_MAX
 
 
+def test_lots_follow_the_instrument(monkeypatch):
+    monkeypatch.delenv("GOLDLAB_DEMO_LOTS", raising=False)
+    assert dt.lots("XAUUSD") == 0.01
+    assert dt.lots("NAS100") == 0.05 <= dt.LOTS_HARD_MAX
+    assert dt.lots("BTCUSD") == 0.01
+
+
 def test_triggers_fire_on_a_breakout():
     m5 = [{"t": b["time"], "st": b["time"], "o": b["open"], "h": b["high"], "l": b["low"], "c": b["close"]} for b in bars(300)]
     m5[-1] = {**m5[-1], "c": m5[-1]["c"] + 20, "h": m5[-1]["c"] + 21}

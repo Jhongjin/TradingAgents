@@ -49,7 +49,8 @@ SYMBOL = os.getenv("GOLDLAB_DEMO_SYMBOL") or "XAUUSD"
 # and wiki under its own data dir, and all of them share one cost ledger and so one daily cap
 INSTRUMENTS = {
     "XAUUSD": {"name": "금(XAUUSD)", "spread": 0.30},
-    "NAS100": {"name": "나스닥100 지수 CFD(NAS100)", "spread": 0.90},
+    # 0.01 lot of NAS100 risks ~$0.5-0.9 per R (gold ~$6-12); user raised it 12-22 to ~0.3-0.4% of balance
+    "NAS100": {"name": "나스닥100 지수 CFD(NAS100)", "spread": 0.90, "lots": 0.05},
     "BTCUSD": {"name": "비트코인 CFD(BTCUSD)", "spread": 11.3},
 }
 
@@ -90,9 +91,12 @@ def data_dir() -> Path:
     return d
 
 
-def lots() -> float:
+def lots(symbol: str | None = None) -> float:
+    """Order size: env GOLDLAB_DEMO_LOTS, else the instrument's own size, else 0.01; never above
+    LOTS_HARD_MAX."""
+    default = (INSTRUMENTS.get(symbol or SYMBOL) or {}).get("lots", 0.01)
     try:
-        v = float(os.getenv("GOLDLAB_DEMO_LOTS", "0.01"))
+        v = float(os.getenv("GOLDLAB_DEMO_LOTS", str(default)))
     except ValueError:
         v = 0.01
     return round(min(max(v, 0.01), LOTS_HARD_MAX), 2)
