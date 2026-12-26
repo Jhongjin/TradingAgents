@@ -22,6 +22,13 @@ The loop, once per closed five-minute bar of gold:
 5. **Rulebook (strong model).** Every few reviews the model rewrites its rulebook (at most
    ten rules) from the lessons and the code's record by setup. The next decisions read it.
 
+**Logic v2 (operator approved 2026-12-26).** The review of 46 trades found no edge in the triggers
+and none in the model's picks. Since then: only signals that agree with the H1 trend are asked
+about, code sets the bracket (3 / 4.5 ATR) and closes after eight hours, the model only says
+enter or wait, the rulebook and the study are frozen, and a no-AI control that takes every such
+signal is scored beside it (``demo_knowledge.control_run``). Trades opened before v2 carry no
+``logic`` field and keep their own stop and target.
+
 Nothing here talks to the real-account terminal: the demo terminal is attached by path
 (``mt5_terminal.demo_path``) and the gate checks the terminal path, the trade mode and the
 server name before every order. Money spent on models is capped per KST day.
@@ -79,6 +86,8 @@ DEFAULT_CAP_USD = 2.0
 DEFAULT_DECIDER = "google:gemini-4-hydrogen"
 DEFAULT_REVIEWER = "anthropic:claude-opus-5-6"
 MAX_RULES = 10
+LOGIC = "v2"
+KNOWLEDGE_FROZEN = True       # v2 evaluation: no rulebook/wiki rewrite, no new study, until the verdict
 
 
 class Refused(RuntimeError):
@@ -231,6 +240,21 @@ def check_plan(answer: Mapping[str, Any], *, bid: float, ask: float, atr_m5: flo
     if reward < 0.8 * risk or reward > 6 * risk:
         raise Refused(f"목표/손절 비율 {reward / risk:.2f}가 0.8~6 밖")
     return Plan(side, round(entry, digits), stop, target, round(risk, digits), round(reward, digits))
+
+
+def v2_answer(side: str, *, bid: float, ask: float, atr_m5: float) -> dict[str, Any]:
+    """The bracket code sets for a v2 trade, in the shape ``check_plan`` reads."""
+
+    from .demo_knowledge import V2_STOP_ATR, V2_TARGET_ATR
+
+    sg, entry = (1, ask) if side == "long" else (-1, bid)
+    return {"action": side, "stop": entry - sg * V2_STOP_ATR * atr_m5, "target": entry + sg * V2_TARGET_ATR * atr_m5}
+
+
+def h1_before(h1: Sequence[Mapping[str, float]], bar_st: int) -> list[Mapping[str, float]]:
+    """Hours completed before the hour of the signal bar, as ``h1_trend_series`` sees them in the study."""
+
+    return [b for b in h1 if int(b["st"]) < bar_st // 3600 * 3600]
 
 
 def excursions(side: str, entry: float, risk: float, path: Sequence[Mapping[str, float]]) -> dict[str, float | None]:
@@ -416,13 +440,13 @@ def ask_json(role: str, spec: str, system: str, user: str, *, max_out: int, chat
 
 DECIDE_SYSTEM = """당신은 금(XAUUSD) 단기 매매를 배우는 AI 트레이더입니다. 지금은 모의계좌이고, 목표는 당장의 수익이 아니라 '왜 들어갔고 왜 이기고 졌는지'가 남는 거래 기록을 쌓아 스스로 나아지는 것입니다.
 - 주어진 숫자만 근거로 판단합니다. 뉴스나 숫자에 없는 사실을 지어내지 않습니다.
-- 수량은 코드가 고정합니다. 당신은 방향(long/short/wait), 손절가, 목표가, 이유만 정합니다.
-- 손절가는 이 판단이 틀렸다고 볼 가격(직전 구조 바깥)에 둡니다. 목표가는 현실적으로 닿을 수 있는 곳에 둡니다.
+- 방향, 수량, 손절(ATR 3배), 목표(ATR 4.5배), 최대 8시간 보유는 모두 코드가 고정합니다. 당신은 이 신호에 **들어갈지(제시된 방향) 관망할지(wait)**와 이유만 정합니다. 반대 방향은 고를 수 없습니다.
+- 당신의 선택은 「모든 신호를 그대로 따라간 기록」과 비교됩니다. 평균보다 나은 신호를 고르고 나쁜 신호를 거르는 것이 당신의 일입니다.
+- 규칙집은 이전 방식에서 쓴 것입니다. 진입 조건만 참고하고, 손절·목표 위치나 중간 정리에 관한 내용은 적용하지 않습니다.
 - 당신의 규칙집과 지금까지 기록을 읽고 따릅니다. 기록이 나쁜 셋업은 피하거나 조건을 좁힙니다.
 - [내 지식]의 과거 연구는 같은 트리거를 1년 치 데이터로 재생한 결과입니다. '기준 대비'가 아무 때나 들어갔을 때보다 나은지, 앞/뒤 절반이 같은 부호인지, 우연 확률 q가 낮은지 봅니다. '안정'은 둘 다 통과한 칸뿐이고, q가 큰 칸은 참고만 합니다. 연구가 불리하다고 말하는 쪽으로 들어가려면 그 이유를 reason에 씁니다. '차이 없음'으로 표시된 칸은 들어갈 이유도, 관망할 이유도 아닙니다 — 그때는 지금 차트 구조로 판단합니다.
 - 관망도 나중에 '들어갔다면'으로 채점됩니다. 근거 없이 관망만 반복하면 배울 거래가 쌓이지 않습니다.
 - 열린 가설을 검증하는 진입이면 tests에 가설 번호를 적습니다.
-- 학습 단계라 셋업이 그럴듯하면 들어가 보는 것도 괜찮습니다. 확신이 없으면 wait.
 JSON 하나만 답합니다."""
 
 DECIDE_USER = """[지금 상태 — 코드가 계산한 숫자]
@@ -430,6 +454,9 @@ DECIDE_USER = """[지금 상태 — 코드가 계산한 숫자]
 
 [이번에 질문하는 이유(트리거)]
 {triggers}
+
+[이번 신호의 방향 — 코드가 정함, 1시간 추세와 같음]
+{side}
 
 [내 규칙집]
 {rules}
@@ -444,7 +471,7 @@ DECIDE_USER = """[지금 상태 — 코드가 계산한 숫자]
 {knowledge}
 
 다음 JSON으로만 답하세요:
-{{"action": "long|short|wait", "setup": "셋업 이름(짧게, 같은 셋업은 같은 이름)", "reason": "왜 이 판단인지 한국어 2~3문장", "stop": 숫자 또는 null, "target": 숫자 또는 null, "expect": "맞다면 다음 1~2시간에 보여야 할 것", "wrong_if": "이렇게 되면 틀린 것", "tests": "검증하는 가설 번호 또는 null"}}"""
+{{"action": "{side}|wait", "setup": "셋업 이름(짧게, 같은 셋업은 같은 이름)", "reason": "왜 이 판단인지 한국어 2~3문장", "expect": "맞다면 다음 1~2시간에 보여야 할 것", "wrong_if": "이렇게 되면 틀린 것", "tests": "검증하는 가설 번호 또는 null"}}"""
 
 REVIEW_SYSTEM = """당신은 자기 거래를 복기하는 AI 트레이더입니다. 결과 숫자는 코드가 계산했으니 그대로 쓰고, 새 숫자를 만들지 않습니다. 결과(이김/짐)와 과정(판단이 좋았나)을 구분합니다: 좋은 판단도 질 수 있고 나쁜 판단도 이길 수 있습니다. JSON 하나만 답합니다."""
 
@@ -569,7 +596,7 @@ class Engine:
         try:
             if kb.update_shadow(self.mt5, SYMBOL):
                 kb.render_wiki()
-            if kb.study_is_stale():
+            if not KNOWLEDGE_FROZEN and kb.study_is_stale():
                 kb.run_study(self.mt5, SYMBOL, self.to_utc, log=log)
         except Exception as exc:  # noqa: BLE001 - learning never stops trading
             log(f"지식 갱신 오류: {exc.__class__.__name__}: {str(exc)[:200]}")
@@ -588,17 +615,72 @@ class Engine:
         tick = self.mt5.symbol_info_tick(SYMBOL)
         if tick is None or time.time() - self.to_utc(int(tick.time)) > 180:
             return                                    # market shut: nothing to decide
+        self.time_exit(m5)
         fired = triggers(m5)
         if not fired:
             return
         self.consider(m5, tick, fired)
+
+    def time_exit(self, m5: Sequence[Mapping[str, float]]) -> None:
+        """Close a v2 trade once ``V2_HOLD_BARS`` bars have closed after its signal bar. Called once
+        per new bar with a live tick, so a failed close is tried again on the next bar."""
+
+        from .demo_knowledge import V2_HOLD_BARS
+
+        mt5 = self.mt5
+        held = {int(p.ticket): p for p in self.our_positions()}
+        for t in load_trades():
+            pos = held.get(int(t.get("position_id") or 0))
+            if t.get("logic") != LOGIC or t.get("status") != "open" or pos is None:
+                continue
+            if sum(1 for b in m5 if b["st"] > t["signal_st"]) < V2_HOLD_BARS:
+                continue
+            check_demo(mt5)
+            tick = mt5.symbol_info_tick(SYMBOL)
+            long = t["plan"]["side"] == "long"
+            req = {"action": mt5.TRADE_ACTION_DEAL, "symbol": SYMBOL, "volume": float(pos.volume), "position": int(pos.ticket),
+                   "type": mt5.ORDER_TYPE_SELL if long else mt5.ORDER_TYPE_BUY, "price": float(tick.bid if long else tick.ask),
+                   "deviation": 30, "magic": MAGIC, "comment": f"GL-AI {t['id'][-4:]} 8h", "type_time": mt5.ORDER_TIME_GTC,
+                   "type_filling": filling(mt5, mt5.symbol_info(SYMBOL))}
+            if self.dry_run:
+                log("[연습] 8시간 만료 청산")
+                continue
+            t["exit_requested"] = "8시간 만료"
+            save_trade(t)
+            res = mt5.order_send(req)
+            code = getattr(res, "retcode", None)
+            if code not in (mt5.TRADE_RETCODE_DONE, mt5.TRADE_RETCODE_PLACED):
+                log(f"8시간 만료 청산 실패: {code} {getattr(res, 'comment', '')} — 다음 봉에 다시 시도")
 
     def consider(self, m5: list[dict[str, float]], tick: Any, fired: list[str], *, force: bool = False) -> dict[str, Any] | None:
         trades = load_trades()
         asks = [r for r in read_jsonl("decisions.jsonl") if r.get("day") == kst_day()]
         n_today, losses = self.day_counts(trades)
         why_not = None
-        if (self.mt5.positions_get(symbol=SYMBOL) or ()) or any(t.get("status") in ("open", "sending") for t in trades):
+        from . import demo_knowledge as kb
+
+        info = self.mt5.symbol_info(SYMBOL)
+        digits = int(getattr(info, "digits", 2) or 2)
+        h1 = h1_before(_bars(self.mt5.copy_rates_from_pos(SYMBOL, self.mt5.TIMEFRAME_H1, 1, 300), self.to_utc), int(m5[-1]["st"]))
+        if len(h1) < 60:
+            log("1시간봉이 부족해 이번 신호는 건너뜀")
+            return None
+        state = features(m5, h1, bid=float(tick.bid), ask=float(tick.ask), digits=digits)
+        stops_level = float(getattr(info, "trade_stops_level", 0) or 0) * float(getattr(info, "point", 0.01) or 0.01)
+        side = kb.signal_side(fired)
+        v2_side = side if side and state["h1_trend"] == ("상승" if side == "long" else "하락") else None
+        if v2_side:
+            try:
+                check_plan(v2_answer(v2_side, bid=float(tick.bid), ask=float(tick.ask), atr_m5=atr(m5)), bid=float(tick.bid), ask=float(tick.ask),
+                           atr_m5=atr(m5), min_stop=stops_level, digits=digits)
+            except Refused as exc:              # e.g. a spread too wide for the stop: neither the AI nor the control trades it
+                v2_side, why_not = None, str(exc)
+        else:
+            why_not = "신호에 방향이 없음" if not side else f"1시간 추세({state['h1_trend']})와 반대 방향"
+        legacy = any(t.get("status") == "open" and t.get("logic") != LOGIC for t in trades)
+        if why_not:
+            pass
+        elif (self.mt5.positions_get(symbol=SYMBOL) or ()) or any(t.get("status") in ("open", "sending") for t in trades):
             why_not = "이미 포지션 있음"
         elif n_today >= MAX_TRADES_PER_DAY:
             why_not = f"오늘 거래 {n_today}회로 상한"
@@ -610,22 +692,16 @@ class Engine:
             why_not = "오늘 질문 횟수 상한"
         elif not force and asks and datetime.now(timezone.utc) - datetime.fromisoformat(asks[-1]["at"]) < timedelta(minutes=ASK_COOLDOWN_MINUTES):
             why_not = "직전 질문 후 15분 안"
-        from . import demo_knowledge as kb
-
-        kb.record_event(m5, tick, fired, asked=not why_not, why_not=why_not, dry_run=self.dry_run)
+        kb.record_event(m5, tick, fired, asked=not why_not, why_not=why_not, dry_run=self.dry_run, v2_side=v2_side, legacy_open=legacy)
         if why_not:
             log(f"트리거 {', '.join(fired)} → 질문 안 함: {why_not}")
             return None
-        info = self.mt5.symbol_info(SYMBOL)
-        digits = int(getattr(info, "digits", 2) or 2)
-        h1 = _bars(self.mt5.copy_rates_from_pos(SYMBOL, self.mt5.TIMEFRAME_H1, 1, 60), self.to_utc)
-        state = features(m5, h1, bid=float(tick.bid), ask=float(tick.ask), digits=digits)
-        closed = [t for t in trades if t.get("result")]
+        closed = [t for t in trades if t.get("result") and t.get("logic") == LOGIC]     # v1 trades had other stops
         recent = [{"side": t["plan"]["side"], "setup": t["decision"].get("setup"), "r": t["result"].get("r"), "lesson": (t.get("review") or {}).get("lesson")}
                   for t in closed[-5:]]
         rules = rulebook()
         user = DECIDE_USER.format(
-            state=json.dumps(state, ensure_ascii=False), triggers=", ".join(fired),
+            state=json.dumps(state, ensure_ascii=False), triggers=", ".join(fired), side=v2_side,
             rules="\n".join(f"- {r}" for r in rules) or "(아직 없음 — 첫 거래들)",
             record=json.dumps(record_by(closed, "setup"), ensure_ascii=False) or "{}",
             recent=json.dumps(recent, ensure_ascii=False),
@@ -636,22 +712,27 @@ class Engine:
             append_jsonl("decisions.jsonl", {**row, "outcome": "no_answer"})
             return None
         try:
-            stops_level = float(getattr(info, "trade_stops_level", 0) or 0) * float(getattr(info, "point", 0.01) or 0.01)
-            plan = check_plan(answer, bid=float(tick.bid), ask=float(tick.ask), atr_m5=state["atr14_m5"], min_stop=stops_level, digits=digits)
+            chosen = str(answer.get("action") or "").lower()
+            if chosen not in (v2_side, "wait"):
+                raise Refused(f"코드가 정한 방향({v2_side})이 아님: {chosen or '없음'}")
+            now = self.mt5.symbol_info_tick(SYMBOL) or tick          # the answer took a while: bracket from the price now
+            bid, ask = float(now.bid), float(now.ask)
+            plan = check_plan(v2_answer(v2_side, bid=bid, ask=ask, atr_m5=atr(m5)) if chosen == v2_side else answer,
+                              bid=bid, ask=ask, atr_m5=atr(m5), min_stop=stops_level, digits=digits)
         except Refused as exc:
             append_jsonl("decisions.jsonl", {**row, "outcome": "wait" if str(answer.get("action")).lower() == "wait" else f"refused: {exc}"})
             log(f"판단: {answer.get('action')} [{answer.get('setup')}] — {exc if str(answer.get('action')).lower() != 'wait' else answer.get('reason')}")
             return None
         append_jsonl("decisions.jsonl", {**row, "outcome": "enter"})
-        return self.enter(plan, answer, state, fired, info)
+        return self.enter(plan, {**answer, "stop": plan.stop, "target": plan.target}, state, fired, info, signal_st=int(m5[-1]["st"]))
 
-    def enter(self, plan: Plan, answer: Mapping[str, Any], state: Mapping[str, Any], fired: list[str], info: Any) -> dict[str, Any] | None:
+    def enter(self, plan: Plan, answer: Mapping[str, Any], state: Mapping[str, Any], fired: list[str], info: Any, *, signal_st: int) -> dict[str, Any] | None:
         mt5 = self.mt5
         check_demo(mt5)                                # once more, right before the order
         if mt5.positions_get(symbol=SYMBOL):
             raise Refused("이미 포지션 있음")
         tid = datetime.now(KST).strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]
-        trade = {"id": tid, "status": "sending", "opened_at": now_iso(), "symbol": SYMBOL, "lots": lots(),
+        trade = {"id": tid, "logic": LOGIC, "signal_st": signal_st, "status": "sending", "opened_at": now_iso(), "symbol": SYMBOL, "lots": lots(),
                  "session": state["session"], "setup": answer.get("setup"), "triggers": fired,
                  "plan": plan.__dict__, "decision": dict(answer), "state": dict(state), "decider": self.decider}
         tick = mt5.symbol_info_tick(SYMBOL)
@@ -694,6 +775,8 @@ class Engine:
             res = self.close_info(t)
             if res is None:
                 continue
+            if res["exit_reason"] == "직접·기타 청산" and t.get("exit_requested"):
+                res["exit_reason"] = t["exit_requested"]
             t.update(status="closed", closed_at=now_iso(), result=res)
             save_trade(t)
             log(f"청산: {t['plan']['side']} [{t.get('setup')}] {res['exit_reason']} · {res['usd']:+.2f}$ · {res.get('r') or 0:+.2f}R · {res['minutes']}분")
@@ -742,6 +825,10 @@ class Engine:
             render_wiki()
 
     def maybe_rulebook(self, *, force: bool = False) -> None:
+        if KNOWLEDGE_FROZEN:
+            if force:
+                log("규칙집은 2차 로직 평가가 끝날 때까지 고정돼 있어 고치지 않음")
+            return
         trades = [t for t in load_trades() if t.get("review")]
         p = data_dir() / "rulebook.json"
         done = 0
@@ -777,6 +864,35 @@ class Engine:
 # --------------------------------------------------------------------------
 # the Korean report the operator reads
 # --------------------------------------------------------------------------
+def evaluation_lines(ev: Mapping[str, Mapping[str, Any]]) -> list[str]:
+    names = {"ai": "AI가 실제로 한 거래", "control": "AI 없이 신호를 모두 따라간 기록(주문 없음)", "taken": "AI가 들어간 신호(같은 기준 채점)", "passed": "AI가 관망한 신호(같은 기준 채점)"}
+    return [f"- {names[k]}: " + (f"{g['n']}건 · 이익 {g['wins']}건 · 합계 {g['total_r']:+.2f}R · 평균 {g['avg_r']:+.3f}R" + (f" (표준오차 {g['se']:.3f})" if g["se"] is not None else "") if g["n"] else "아직 없음")
+            for k, g in ev.items()]
+
+
+def evaluate_all(base: Path | None = None) -> dict[str, Any]:
+    """Both symbols: one evaluation each, plus every trade and signal pooled ("전체")."""
+
+    from . import demo_knowledge as kb
+
+    out: dict[str, Any] = {}
+    pooled: dict[str, list[float]] = {"ai": [], "control": [], "taken": [], "passed": []}
+    for d in sorted((base or REPO / "logs").glob("demo-trader*")):
+        if not (d / "trades").is_dir():
+            continue
+        trades = [json.loads(p.read_text(encoding="utf-8")) for p in sorted((d / "trades").glob("*.json"))]
+        p = d / "shadow.jsonl"
+        rows = [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines() if x.strip()] if p.exists() else []
+        out[d.name] = kb.evaluation(trades, rows, max_trades=MAX_TRADES_PER_DAY, max_losses=MAX_LOSSES_PER_DAY)
+        live = [r for r in rows if r.get("v2_side") and not r.get("legacy_open")]
+        pooled["ai"] += [t["result"]["r"] for t in trades if t.get("logic") == LOGIC and (t.get("result") or {}).get("r") is not None]
+        pooled["control"] += [r["v2_r"] for r in kb.control_run(rows, max_trades=MAX_TRADES_PER_DAY, max_losses=MAX_LOSSES_PER_DAY)]
+        pooled["taken"] += [r["v2_r"] for r in live if r.get("outcome") == "enter"]
+        pooled["passed"] += [r["v2_r"] for r in live if r.get("outcome") == "wait"]
+    out["전체"] = {k: kb._r_line(v) for k, v in pooled.items()}
+    return out
+
+
 def write_report() -> Path:
     trades = load_trades()
     closed = [t for t in trades if t.get("result")]
@@ -788,10 +904,17 @@ def write_report() -> Path:
         t = open_[0]
         lines += ["## 지금 열린 거래", "", f"- {t['plan']['side']} {t['lots']}랏 @{t.get('fill')} · 손절 {t['plan']['stop']} · 목표 {t['plan']['target']} · [{t.get('setup')}]",
                   f"- 들어간 이유: {t['decision'].get('reason')}", ""]
+    from . import demo_knowledge as kb
+
+    lines += ["## 2차 로직 평가 (2026-12-26 교체)", "",
+              f"1시간 추세와 같은 방향만 · 손절 {kb.V2_STOP_ATR:g} ATR · 목표 {kb.V2_TARGET_ATR:g} ATR · 최대 8시간 · 규칙집 고정. 두 종목 합쳐 {kb.V2_CHECKPOINTS[0]}건에서 중간 점검, {kb.V2_CHECKPOINTS[1]}건에서 결론.", ""]
+    lines += evaluation_lines(kb.evaluation(trades, read_jsonl("shadow.jsonl"), max_trades=MAX_TRADES_PER_DAY, max_losses=MAX_LOSSES_PER_DAY)) + [""]
     lines += ["## 지금 규칙집", ""] + ([f"{i}. {r}" for i, r in enumerate(book, 1)] or ["(아직 없음 — 복기 5건이 쌓이면 처음 씁니다)"]) + [""]
-    rec = record_by(closed, "setup")
-    if rec:
-        lines += ["## 셋업별 기록 (코드 계산)", ""] + [f"- {k}: {g['n']}회 · 합계 {g['total_r']:+.2f}R · 평균 {g['avg_r']:+.2f}R" for k, g in sorted(rec.items(), key=lambda kv: -kv[1]['n'])] + [""]
+    for title, part in (("2차 로직", [t for t in closed if t.get("logic") == LOGIC]), ("1차 로직", [t for t in closed if t.get("logic") != LOGIC])):
+        rec = record_by(part, "setup")
+        if not rec:
+            continue
+        lines += [f"## 셋업별 기록 — {title} (코드 계산)", ""] + [f"- {k}: {g['n']}회 · 합계 {g['total_r']:+.2f}R · 평균 {g['avg_r']:+.2f}R" for k, g in sorted(rec.items(), key=lambda kv: -kv[1]['n'])] + [""]
     lines += ["## 거래별 복기 (새것부터)", ""]
     for t in reversed(closed[-50:]):
         res, rv, d = t["result"], t.get("review") or {}, t["decision"]
@@ -838,11 +961,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     sub.add_parser("report", help="보고서 다시 쓰기")
     sub.add_parser("rulebook", help="위키(셋업·규칙·가설) 지금 다시 쓰기 — 유료 1회")
     sub.add_parser("study", help="과거 5분봉으로 트리거 연구 다시 하기 — 무료")
+    sub.add_parser("evaluate", help="2차 로직 평가: AI 거래와 AI 없는 기록 비교 — 무료, 읽기만")
     sub.add_parser("wiki", help="위키 md 다시 만들기 — 무료")
     args = ap.parse_args(argv)
 
     if args.cmd == "report":
         print(write_report())
+        return 0
+    if args.cmd == "evaluate":
+        for name, ev in evaluate_all().items():
+            print("\n".join([f"[{name}]", *evaluation_lines(ev)]))
         return 0
     if args.cmd == "wiki":
         from .demo_knowledge import render_wiki

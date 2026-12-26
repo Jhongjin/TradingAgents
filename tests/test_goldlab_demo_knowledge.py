@@ -159,3 +159,49 @@ def test_shadow_scores_a_wait_from_later_bars(tmp_store):
 def test_knowledge_has_no_order_code():
     src = open(kb.__file__, encoding="utf-8").read()
     assert "order_send" not in src and "order_check" not in src
+
+
+def test_every_trigger_but_the_big_bar_has_a_side():
+    assert kb.signal_side(["2시간 고점 돌파", "큰 봉(ATR 2.5배 이상)"]) == "long"
+    assert kb.signal_side(["하락 추세 EMA20 반등"]) == "short"
+    assert kb.signal_side(["큰 봉(ATR 2.5배 이상)"]) is None and kb.signal_side(["2시간 고점 돌파", "RSI 과매도 진입"]) is None
+    b = synthetic()
+    s = kb.series(b)
+    seen = {t for i in range(300, len(b)) for t in kb.triggers_at(b, s, i)}
+    assert set(kb._UP) | set(kb._DOWN) == {t for t in seen if not t.startswith("큰 봉")}
+
+
+def test_live_h1_trend_equals_the_studied_one():
+    b = synthetic()
+    trend = kb.h1_trend_series(b)
+    hours = {}
+    for x in b:
+        hours[x["st"] // 3600 * 3600] = {"t": x["t"], "st": x["st"] // 3600 * 3600, "c": x["c"]}
+    h1 = list(hours.values())
+    for i in range(4000, 5999, 37):
+        got = dt.h1_before(h1, b[i]["st"])
+        c = [x["c"] for x in got]
+        assert ("상승" if dt.ema(c, 20)[-1] > dt.ema(c, 50)[-1] else "하락") == trend[i]
+
+
+def sig(st, r, exit_st, **k):
+    return {"st": st, "day": "d1", "v2_side": "long", "v2_r": r, "v2_exit_st": exit_st, **k}
+
+
+def test_control_takes_every_signal_it_is_free_for_under_the_same_limits():
+    rows = [sig(10, 1.5, 50), sig(20, 1.5, 60), sig(5, 1.5, 9, legacy_open=True), sig(50, -1.0, 55), {"st": 56, "long_r": 1}, sig(57, 1.5, 58, day="d2")]
+    assert [r["st"] for r in kb.control_run(rows, max_trades=12, max_losses=6)] == [10, 50, 57]
+    losses = [sig(i, -1.0, i) for i in range(1, 10)]
+    assert len(kb.control_run(losses, max_trades=12, max_losses=6)) == 6
+    assert len(kb.control_run([sig(i, 1.0, i) for i in range(1, 20)], max_trades=12, max_losses=6)) == 12
+
+
+def test_a_v2_signal_is_scored_only_when_eight_hours_have_passed(tmp_store):
+    mt5 = FakeMT5()
+    m5 = dt._bars(mt5.copy_rates_from_pos("XAUUSD", 5, 0, 3000))
+    tick = SimpleNamespace(bid=3700.0, ask=3700.3)
+    kb.record_event(m5[:2920], tick, ["2시간 고점 돌파"], asked=True, why_not=None, dry_run=False, v2_side="long")   # 80 bars later: too young
+    kb.record_event(m5[:2500], tick, ["2시간 고점 돌파"], asked=True, why_not=None, dry_run=False, v2_side="long")
+    assert kb.update_shadow(mt5, "XAUUSD", force=True) == 1
+    r = dt.read_jsonl("shadow.jsonl")[0]
+    assert r["st"] == m5[2499]["st"] and r["v2_side"] == "long" and r["v2_exit_st"] > r["st"] and r["legacy_open"] is False

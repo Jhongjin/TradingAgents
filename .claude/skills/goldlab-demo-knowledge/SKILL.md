@@ -36,3 +36,12 @@ Source of truth for the model-written parts is `logs/demo-trader/knowledge.json`
 
 ## Several symbols (12-21)
 One engine per symbol (GOLDLAB_DEMO_SYMBOLS, default XAUUSD,NAS100), started by automation/goldlab_demo_trader_loop.py. Gold data stays in logs/demo-trader; other symbols use logs/demo-trader-<symbol> with their own trades, study and wiki. All share logs/demo-trader/costs.jsonl, so the daily caps cover every symbol together. A per-symbol localhost port stops a twin engine. Run CLI commands for a symbol with GOLDLAB_DEMO_SYMBOL, GOLDLAB_DEMO_DIR and GOLDLAB_DEMO_COSTS set the same way.
+
+## Logic v2 (2026-12-26, operator approved) — evaluation in progress
+Why: 46 v1 trades and a one-year replay showed no edge in the triggers or in the model's picks (`experiments.md`, 2026-12-26).
+- Only signals that agree with the H1 trend are asked about. Code sets stop 3 ATR, target 4.5 ATR and closes after 8 hours (96 M5 bars). The model answers enter or wait.
+- `KNOWLEDGE_FROZEN` in `demo_trader.py`: no curator, no rulebook command, no weekly study until the verdict. Do not change v2 constants, prompt or rulebook mid-evaluation; that restarts the count.
+- No-AI control: `demo_knowledge.control_run` takes every v2 signal under the same one-position and daily limits. Read it with `-m goldlab.demo_trader evaluate` (free, read-only, both symbols pooled).
+- Verdict: interim look at 100 closed v2 AI trades (both symbols), decision at 300. If the AI does not beat the control, drop the AI decision.
+- v2 trades carry `"logic": "v2"`. v1 records are copied to `logs/archive-demo-v1-2026-12-26/` and stay in the live folders too.
+- One-year replay of the control: `scripts/goldlab_v2_replay.py`. Expect about +0.01R (gold) and +0.07R (NAS100) per trade, not more.

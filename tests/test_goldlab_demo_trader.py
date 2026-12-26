@@ -62,7 +62,9 @@ class FakeMT5:
         return SimpleNamespace(bid=self.bid, ask=self.ask, time=int(time.time()) + 2 * 3600)
 
     def copy_rates_from_pos(self, s, tf, start, n):
-        return bars(n, every=3600 if tf == self.TIMEFRAME_H1 else 300)
+        if tf == self.TIMEFRAME_H1:                    # hours before the five-minute bars, rising
+            return bars(n, every=3600, t0=1_766_000_000 // 3600 * 3600 - 3600 * n)
+        return bars(n)
 
     def copy_rates_range(self, s, tf, a, b):
         return bars(20, start=3700.0, step=0.3, every=60)
@@ -171,7 +173,10 @@ def test_a_full_trade_enters_closes_reviews_and_reports(tmp_store):
     trade = eng.consider(m5, mt5.symbol_info_tick("XAUUSD"), ["2시간 고점 돌파"], force=True)
     assert trade and trade["status"] == "open" and len(mt5.sent) == 1
     req = mt5.sent[0]
-    assert req["volume"] == 0.01 and req["sl"] == 3697.0 and req["tp"] == 3706.0 and req["magic"] == dt.MAGIC
+    a = dt.atr(m5)                                      # the bracket is code's, not the model's 3697/3706
+    assert req["volume"] == 0.01 and req["magic"] == dt.MAGIC
+    assert req["sl"] == pytest.approx(3700.4 - 3 * a, abs=0.011) and req["tp"] == pytest.approx(3700.4 + 4.5 * a, abs=0.011)
+    assert trade["logic"] == "v2" and trade["signal_st"] == m5[-1]["st"]
 
     # a second question while the position is open never reaches the model or the broker
     assert eng.consider(m5, mt5.symbol_info_tick("XAUUSD"), ["x"], force=True) is None
@@ -184,7 +189,7 @@ def test_a_full_trade_enters_closes_reviews_and_reports(tmp_store):
     eng.sync_closed()
     t = dt.load_trades()[0]
     assert t["status"] == "closed" and t["result"]["exit_reason"] == "목표 도달"
-    assert t["result"]["usd"] == 5.6 and t["result"]["r"] == pytest.approx(1.65, abs=0.01)
+    assert t["result"]["usd"] == 5.6 and t["result"]["r"] == pytest.approx(5.6 / (3700.4 - req["sl"]), abs=0.01)
     assert t["review"]["lesson"] == "돌파 뒤 첫 눌림을 기다린다"
     report = (tmp_store / "report.md").read_text(encoding="utf-8")
     assert "돌파 뒤 첫 눌림을 기다린다" in report and "목표 도달" in report
@@ -248,3 +253,110 @@ def test_order_code_lives_only_in_the_demo_trader():
     root = Path(dt.__file__).resolve().parent
     hits = [p.name for p in root.rglob("*.py") if "order_send" in p.read_text(encoding="utf-8")]
     assert hits == ["demo_trader.py"]
+
+
+def v2_engine(mt5, action, asked=None):
+    def chat(spec):
+        def reply(system, user):
+            if asked is not None:
+                asked.append(user)
+            return LLMReply(json.dumps({"action": action, "setup": "s", "reason": "r"}), 1000, 200)
+        return reply
+
+    eng = dt.Engine(mt5, decider="test:decider", reviewer="test:reviewer", chat=chat)
+    eng.ensure()
+    return eng, dt._bars(mt5.copy_rates_from_pos("XAUUSD", 5, 0, 301))[:-1]
+
+
+@pytest.mark.parametrize("fired,why", [(["2시간 저점 이탈"], "반대 방향"), (["큰 봉(ATR 2.5배 이상)"], "방향이 없음"), (["2시간 고점 돌파", "하락 추세 EMA20 반등"], "방향이 없음")])
+def test_v2_never_asks_against_the_h1_trend_or_without_a_direction(fired, why):
+    mt5, asked = FakeMT5(), []
+    eng, m5 = v2_engine(mt5, "short", asked)
+    assert eng.consider(m5, mt5.symbol_info_tick("XAUUSD"), fired, force=True) is None
+    e = dt.read_jsonl("events.jsonl")[-1]
+    assert not asked and not mt5.sent and why in e["why_not"] and e["v2_side"] is None
+
+
+def test_v2_refuses_the_opposite_side_and_accepts_wait():
+    mt5, asked = FakeMT5(), []
+    for action, outcome in (("short", "refused"), ("wait", "wait"), (None, "refused")):
+        eng, m5 = v2_engine(mt5, action, asked)
+        assert eng.consider(m5, mt5.symbol_info_tick("XAUUSD"), ["2시간 고점 돌파"], force=True) is None
+        assert dt.read_jsonl("decisions.jsonl")[-1]["outcome"].startswith(outcome)
+    assert not mt5.sent and '"action": "long|wait"' in asked[0]
+    assert dt.read_jsonl("events.jsonl")[-1]["v2_side"] == "long"
+
+
+def test_v2_wide_spread_is_no_signal_for_the_ai_or_the_control():
+    mt5, asked = FakeMT5(), []
+    mt5.ask = mt5.bid + 30
+    eng, m5 = v2_engine(mt5, "long", asked)
+    assert eng.consider(m5, mt5.symbol_info_tick("XAUUSD"), ["2시간 고점 돌파"], force=True) is None
+    e = dt.read_jsonl("events.jsonl")[-1]
+    assert not asked and e["v2_side"] is None and "좁음" in e["why_not"]
+
+
+def test_v2_closes_after_eight_hours_and_leaves_v1_trades_alone():
+    mt5 = FakeMT5()
+    eng, m5 = v2_engine(mt5, "long")
+    trade = eng.consider(m5, mt5.symbol_info_tick("XAUUSD"), ["2시간 고점 돌파"], force=True)
+    mt5.positions[0].volume = 0.01
+    later = lambda n: m5 + [{**m5[-1], "st": m5[-1]["st"] + 300 * k} for k in range(1, n + 1)]  # noqa: E731
+    eng.time_exit(later(95))
+    assert len(mt5.sent) == 1
+    legacy = {k: v for k, v in trade.items() if k != "logic"}
+    dt.save_trade(legacy)
+    eng.time_exit(later(96))
+    assert len(mt5.sent) == 1                           # a v1 trade keeps its own stop and target
+    dt.save_trade(trade)
+    eng.time_exit(later(96))
+    req = mt5.sent[-1]
+    assert len(mt5.sent) == 2 and req["position"] == 777 and req["type"] == mt5.ORDER_TYPE_SELL and req["price"] == mt5.bid
+    mt5.positions = []
+    mt5.deals = [SimpleNamespace(entry=0, time=1_766_000_000, price=3700.4, profit=0.0, swap=0.0, commission=0.0, fee=0.0, reason=3),
+                 SimpleNamespace(entry=1, time=1_766_028_800, price=3701.0, profit=0.6, swap=0.0, commission=0.0, fee=0.0, reason=3)]
+    eng.sync_closed()
+    assert dt.load_trades()[0]["result"]["exit_reason"] == "8시간 만료"
+
+
+def test_time_exit_refuses_a_real_account():
+    mt5 = FakeMT5()
+    eng, m5 = v2_engine(mt5, "long")
+    eng.consider(m5, mt5.symbol_info_tick("XAUUSD"), ["2시간 고점 돌파"], force=True)
+    mt5.positions[0].volume = 0.01
+    mt5.mode = 2
+    with pytest.raises(dt.Refused):
+        eng.time_exit(m5 + [{**m5[-1], "st": m5[-1]["st"] + 300 * k} for k in range(1, 100)])
+    assert len(mt5.sent) == 1
+
+
+def test_signals_while_a_v1_trade_is_open_are_marked():
+    mt5 = FakeMT5()
+    eng, m5 = v2_engine(mt5, "long")
+    dt.save_trade({"id": "old", "status": "open", "opened_at": dt.now_iso(), "position_id": 1, "plan": {"side": "long"}})
+    assert eng.consider(m5, mt5.symbol_info_tick("XAUUSD"), ["2시간 고점 돌파"], force=True) is None
+    assert dt.read_jsonl("events.jsonl")[-1]["legacy_open"] is True
+
+
+def test_knowledge_is_frozen_during_the_evaluation(monkeypatch):
+    mt5 = FakeMT5()
+    eng, _ = v2_engine(mt5, "long")
+    from goldlab import demo_knowledge as kb
+
+    monkeypatch.setattr(kb, "curate", lambda *a, **k: pytest.fail("curated"))
+    monkeypatch.setattr(kb, "run_study", lambda *a, **k: pytest.fail("studied"))
+    eng.maybe_rulebook()
+    eng.maybe_rulebook(force=True)
+    eng.learn()
+
+
+def test_evaluate_all_pools_symbols_and_ignores_v1(tmp_path):
+    base = tmp_path / "logs"
+    for name, r in (("demo-trader", 1.5), ("demo-trader-nas100", -1.0)):
+        (base / name / "trades").mkdir(parents=True)
+        (base / name / "trades" / "a.json").write_text(json.dumps({"logic": "v2", "result": {"r": r}}), encoding="utf-8")
+        (base / name / "trades" / "b.json").write_text(json.dumps({"result": {"r": 9}}), encoding="utf-8")
+        (base / name / "shadow.jsonl").write_text(json.dumps({"st": 1, "day": "d", "v2_side": "long", "v2_r": r, "v2_exit_st": 2, "outcome": "enter"}) + "\n", encoding="utf-8")
+    ev = dt.evaluate_all(base)["전체"]
+    assert ev["ai"]["n"] == 2 and ev["ai"]["total_r"] == 0.5 and ev["control"]["n"] == ev["taken"]["n"] == 2 and ev["passed"]["n"] == 0
+    assert any("AI 없이" in x for x in dt.evaluation_lines(ev))

@@ -51,6 +51,14 @@ MAX_SETUPS = 15
 MAX_HYPOTHESES = 10
 MAX_RULES = 10
 SIDES = ("long", "short")
+# Logic v2 (operator approved 2026-12-26): trade only with the H1 trend, bracket and holding time
+# fixed by code, and a no-AI control that takes every such signal, so the model's choices are measured
+V2_STOP_ATR = 3.0
+V2_TARGET_ATR = 4.5
+V2_HOLD_BARS = 96             # eight hours of M5
+V2_CHECKPOINTS = (100, 300)   # closed AI trades, all symbols together: interim look, then the verdict
+_UP = ("2시간 고점 돌파", "RSI 과매수 진입", "EMA20·50 교차(위로)", "상승 추세 EMA20 눌림")
+_DOWN = ("2시간 저점 이탈", "RSI 과매도 진입", "EMA20·50 교차(아래로)", "하락 추세 EMA20 반등")
 
 
 def _dir() -> Path:
@@ -152,6 +160,13 @@ def triggers_at(bars: Sequence[Mapping[str, float]], s: Mapping[str, list[float]
     return out
 
 
+def signal_side(fired: Sequence[str]) -> str | None:
+    """The direction the triggers themselves point to; None when they disagree or have none (a big bar)."""
+
+    d = sum(t in _UP for t in fired) - sum(t in _DOWN for t in fired)
+    return "long" if d > 0 else "short" if d < 0 else None
+
+
 def h1_trend_series(bars: Sequence[Mapping[str, float]]) -> list[str | None]:
     """H1 trend (EMA20 vs EMA50 of hourly closes) known at each M5 bar: completed hours only."""
 
@@ -184,6 +199,14 @@ def bracket(bars: Sequence[Mapping[str, float]], i: int, side: str, risk: float,
     buys at the ask and a short closes at the ask. Both levels in one bar count as the stop.
     ``None`` when the history ends before the trade could finish."""
 
+    out = bracket_exit(bars, i, side, risk, reward, spread, max_bars)
+    return None if out is None else out[0]
+
+
+def bracket_exit(bars: Sequence[Mapping[str, float]], i: int, side: str, risk: float, reward: float,
+                 spread: float, max_bars: int = MAX_HOLD_BARS) -> tuple[float, int] | None:
+    """``bracket`` plus the index of the bar it ended on."""
+
     n = len(bars)
     if risk <= 0 or i + max_bars >= n:
         return None
@@ -193,18 +216,18 @@ def bracket(bars: Sequence[Mapping[str, float]], i: int, side: str, risk: float,
         sl, tp = entry - risk, entry + reward
         for j in range(i + 1, i + 1 + max_bars):
             if bars[j]["l"] <= sl:
-                return -1.0
+                return -1.0, j
             if bars[j]["h"] >= tp:
-                return reward / risk
-        return (bars[i + max_bars]["c"] - entry) / risk
+                return reward / risk, j
+        return (bars[i + max_bars]["c"] - entry) / risk, i + max_bars
     entry = c
     sl, tp = entry + risk, entry - reward
     for j in range(i + 1, i + 1 + max_bars):
         if bars[j]["h"] + spread >= sl:
-            return -1.0
+            return -1.0, j
         if bars[j]["l"] + spread <= tp:
-            return reward / risk
-    return (entry - (bars[i + max_bars]["c"] + spread)) / risk
+            return reward / risk, j
+    return (entry - (bars[i + max_bars]["c"] + spread)) / risk, i + max_bars
 
 
 # --------------------------------------------------------------------------
@@ -361,14 +384,19 @@ def run_study(mt5: Any, symbol: str, to_utc: Any, *, log: Any = print) -> dict[s
 # --------------------------------------------------------------------------
 # 2. live events and their shadow outcomes
 # --------------------------------------------------------------------------
-def record_event(m5: Sequence[Mapping[str, float]], tick: Any, fired: Sequence[str], *, asked: bool, why_not: str | None, dry_run: bool) -> None:
+def record_event(m5: Sequence[Mapping[str, float]], tick: Any, fired: Sequence[str], *, asked: bool, why_not: str | None, dry_run: bool,
+                 v2_side: str | None = None, legacy_open: bool = False) -> None:
+    """``v2_side``: the direction logic v2 would trade here (None = not a v2 signal). ``legacy_open``:
+    a v1 trade still held the symbol, so neither the AI nor the control may count this signal."""
+
     from .demo_trader import append_jsonl, atr, kst_day
 
     last = m5[-1]
     append_jsonl("events.jsonl", {"at": _now(), "day": kst_day(), "st": int(last["st"]), "t": int(last["t"]),
                                   "triggers": list(fired), "close": round(last["c"], 2), "atr": round(atr(m5), 3),
                                   "spread": round(float(tick.ask) - float(tick.bid), 3) if tick is not None else _spread(),
-                                  "session": session_of(last["t"]), "asked": asked, "why_not": why_not, "dry_run": dry_run})
+                                  "session": session_of(last["t"]), "asked": asked, "why_not": why_not, "dry_run": dry_run,
+                                  "v2_side": v2_side, "legacy_open": legacy_open})
 
 
 def update_shadow(mt5: Any, symbol: str, *, force: bool = False) -> int:
@@ -401,15 +429,58 @@ def update_shadow(mt5: Any, symbol: str, *, force: bool = False) -> int:
         sr = bracket(bars, i, "short", risk, reward, e.get("spread") or _spread())
         if lr is None or sr is None:
             continue
+        v2 = {}
+        if e.get("v2_side"):
+            hit = bracket_exit(bars, i, e["v2_side"], V2_STOP_ATR * e["atr"], V2_TARGET_ATR * e["atr"], e.get("spread") or _spread(), V2_HOLD_BARS)
+            if hit is None:
+                continue                      # not eight hours old yet: score it on a later pass
+            v2 = {"day": e["day"], "v2_side": e["v2_side"], "v2_r": round(hit[0], 3), "v2_exit_st": int(bars[hit[1]]["st"]), "legacy_open": bool(e.get("legacy_open"))}
         bar_label = datetime.fromtimestamp(int(e["t"]), timezone.utc).strftime("%Y-%m-%d %H:%M")
         d = decisions.get(bar_label) or {}
         ans = d.get("answer") or {}
         append_jsonl("shadow.jsonl", {"st": e["st"], "t": e["t"], "bar": bar_label, "triggers": e["triggers"], "session": e["session"],
                                       "asked": e["asked"], "why_not": e.get("why_not"), "outcome": d.get("outcome"),
                                       "action": ans.get("action"), "setup": ans.get("setup"),
-                                      "long_r": round(lr, 2), "short_r": round(sr, 2)})
+                                      "long_r": round(lr, 2), "short_r": round(sr, 2), **v2})
         n += 1
     return n
+
+
+def control_run(rows: Sequence[Mapping[str, Any]], *, max_trades: int, max_losses: int) -> list[Mapping[str, Any]]:
+    """The no-AI control: every v2 signal is taken when the control itself is flat, under the same
+    one-position rule and daily limits as the engine. Pure code over scored signals, no orders."""
+
+    out: list[Mapping[str, Any]] = []
+    busy_until = -1
+    per_day: dict[str, list[float]] = defaultdict(list)
+    for r in sorted((r for r in rows if r.get("v2_side") and not r.get("legacy_open")), key=lambda r: r["st"]):
+        day = per_day[r["day"]]
+        if r["st"] < busy_until or len(day) >= max_trades or sum(x < 0 for x in day) >= max_losses:
+            continue
+        out.append(r)
+        day.append(r["v2_r"])
+        busy_until = r["v2_exit_st"]
+    return out
+
+
+def _r_line(rs: Sequence[float]) -> dict[str, Any]:
+    n = len(rs)
+    if not n:
+        return {"n": 0, "wins": 0, "total_r": 0.0, "avg_r": None, "se": None}
+    m = sum(rs) / n
+    se = math.sqrt(sum((x - m) ** 2 for x in rs) / (n - 1) / n) if n > 1 else None
+    return {"n": n, "wins": sum(x > 0 for x in rs), "total_r": round(sum(rs), 2), "avg_r": round(m, 3), "se": None if se is None else round(se, 3)}
+
+
+def evaluation(trades: Sequence[Mapping[str, Any]], rows: Sequence[Mapping[str, Any]], *, max_trades: int, max_losses: int) -> dict[str, Any]:
+    """Logic v2 so far: the AI's closed trades, the no-AI control, and signals the AI took against
+    signals it passed on (all three in R; the last two scored by the same bracket)."""
+
+    live = [r for r in rows if r.get("v2_side") and not r.get("legacy_open")]
+    return {"ai": _r_line([t["result"]["r"] for t in trades if t.get("logic") == "v2" and (t.get("result") or {}).get("r") is not None]),
+            "control": _r_line([r["v2_r"] for r in control_run(rows, max_trades=max_trades, max_losses=max_losses)]),
+            "taken": _r_line([r["v2_r"] for r in live if r.get("outcome") == "enter"]),
+            "passed": _r_line([r["v2_r"] for r in live if r.get("outcome") == "wait"])}
 
 
 def shadow_summary() -> dict[str, Any]:
@@ -732,6 +803,8 @@ WIKI_README = """# 모의계좌 AI 매매 — 지식 위키
 ## 기준 브래킷
 과거 연구와 그림자 채점은 같은 기준을 씁니다: 손절 ATR 2배, 목표 ATR 3배, 최대 4시간, 스프레드 포함.
 '기준 대비'는 아무 때나 같은 조건으로 들어갔을 때보다 얼마나 나았는지(R)입니다.
+2026-12-26부터 실제 모의 거래는 2차 로직입니다: 1시간 추세와 같은 방향만, 손절 ATR 3배·목표 ATR 4.5배·최대 8시간을 코드가 고정합니다.
+평가 중에는 규칙집·셋업·가설과 이 연구를 갱신하지 않습니다.
 
 ## 다른 에이전트가 이 위키로 공부할 때
 - 먼저 `index.md` → `stats/triggers.md` → 관심 셋업 페이지 순서로 읽습니다.

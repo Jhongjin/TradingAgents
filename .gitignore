@@ -230,3 +230,5 @@ shorts-out/
 
 # AI demo trader journal (local)
 logs/demo-trader/
+logs/demo-trader-*/
+logs/archive-demo-*/
