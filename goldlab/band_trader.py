@@ -13,8 +13,9 @@ Two things were added for safety, not for profit: a broker-side stop 3% away, in
 the terminal dies with a trade open (it would have been hit once in 2018-2026), and no trading on
 US holidays and early closes (the tested history has none of those days).
 
-Judged at 60 and 150 trades against gates set beforehand (``GATE_*``). When the drawdown gate is
-broken no new trade is opened. Orders are sent only through ``demo_trader.market_order``, which
+Judged at 60, 150 and 300 trades against gates set before the first trade (``GATE_*``, revised
+2027-01-01 with zero trades on record): fills at 60, a clear loss at 150, the average at 300. None of
+them proves an edge. When the drawdown gate is broken no new trade is opened. Orders are sent only through ``demo_trader.market_order``, which
 re-checks the demo terminal and account every time. This file holds no order code.
 """
 
@@ -42,7 +43,9 @@ OPEN_MIN, CLOSE_MIN, BAR_MIN, N_BARS = 570, 960, 30, 13
 FLAT_SEC = CLOSE_MIN * 60 - 30            # start closing at 15:59:30
 STOP_PCT = 0.03
 SERVER_MINUS_NY = 7 * 3600                # server day ends at 17:00 New York
-GATE_TRADES, GATE_BP, GATE_DRAWDOWN_USD = (60, 150), 2.0, 150.0      # $300 at 0.10 lot, halved with the size
+GATE_TRADES, GATE_DRAWDOWN_USD = (60, 150, 300), 150.0      # $300 at 0.10 lot, halved with the size
+GATE_FILL_BP, GATE_LOSS_BP, GATE_BP = 1.0, -3.5, 2.0        # 60: per side, worse than the backtest; 150: drop below; 300: wanted
+TESTED_COST_BP = 0.5                                        # per side, already charged in the backtest
 NY = ZoneInfo("America/New_York")
 PORT = 47990
 # NYSE full holidays and early closes. No list for a year means no trading in that year.
@@ -147,15 +150,49 @@ def score(trades: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     return {"n": len(done), "avg_bp": round(sum(bp) / len(bp), 2) if bp else None, "usd": round(total, 2), "drawdown": round(drop, 2)}
 
 
-def verdict(s: Mapping[str, Any]) -> str:
+def fill_gap(trades: Sequence[Mapping[str, Any]], ref: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """How much worse the real fills are than the backtest's, in bp per side. Pairs the k-th trade of a day and side."""
+
+    left: dict[tuple[str, int], list[Mapping[str, Any]]] = {}
+    for r in ref:
+        left.setdefault((r["day"], r["side"]), []).append(r)
+    gaps = []
+    for t in sorted((t for t in trades if t.get("result")), key=lambda t: t["opened_at"]):
+        same = left.get((t["ny_day"], t["side"]))
+        if same:
+            r = same.pop(0)
+            gaps.append(t["side"] * (t["fill"] / r["entry"] - t["result"]["exit"] / r["exit"]) * 1e4 / 2 - TESTED_COST_BP)
+    return {"matched": len(gaps), "bp": round(sum(gaps) / len(gaps), 2) if gaps else None}
+
+
+def verdict(trades: Sequence[Mapping[str, Any]], ref: Sequence[Mapping[str, Any]] | None = None) -> str:
+    """Each gate looks at the first 60, 150 or 300 closed trades only, so looking again later cannot change it."""
+
+    s = score(trades)
+    done = sorted((t for t in trades if t.get("result")), key=lambda t: t["closed_at"])
     if s["drawdown"] > GATE_DRAWDOWN_USD:
         return f"탈락 기준 도달: 낙폭 ${s['drawdown']:.0f} (한도 ${GATE_DRAWDOWN_USD:.0f}) — 새 진입 중단"
-    if s["n"] >= GATE_TRADES[1]:
-        return "결론 시점: " + ("기준 충족" if s["avg_bp"] >= GATE_BP else "탈락 기준 도달") + f" (평균 {s['avg_bp']:+.1f}bp, 기준 +{GATE_BP:g}bp)"
-    if s["n"] >= GATE_TRADES[0]:
-        return f"중간 점검 시점 지남: 평균 {s['avg_bp']:+.1f}bp (기준 +{GATE_BP:g}bp), 결론은 {GATE_TRADES[1]}건"
-    return f"표본 부족: {s['n']}건 / 중간 점검 {GATE_TRADES[0]}건"
-
+    fills, loss, last = GATE_TRADES
+    if s["n"] < fills:
+        return f"표본 부족: {s['n']}건 / 체결 점검 {fills}건"
+    if ref is None:
+        text = "체결 점검은 evaluate로 확인"
+    else:
+        g = fill_gap(done[:fills], ref)
+        if g["matched"] < fills * 0.9:
+            return f"체결 점검 보류: 봉 채점과 짝이 맞은 거래 {g['matched']}/{fills}건 — 원인 확인 필요"
+        if g["bp"] > GATE_FILL_BP:
+            return f"중단 기준 도달: 체결이 백테스트보다 편도 {g['bp']:+.1f}bp 불리 (한도 {GATE_FILL_BP:g}bp)"
+        text = f"체결 점검 통과 (편도 {g['bp']:+.1f}bp, 한도 {GATE_FILL_BP:g}bp)"
+    if s["n"] >= loss:
+        avg = score(done[:loss])["avg_bp"]
+        if avg < GATE_LOSS_BP:
+            return f"탈락 기준 도달: 첫 {loss}건 평균 {avg:+.1f}bp (기준 {GATE_LOSS_BP:g}bp)"
+        text += f" · 첫 {loss}건 평균 {avg:+.1f}bp, 계속 관찰(합격 아님)"
+    if s["n"] >= last:
+        avg = score(done[:last])["avg_bp"]
+        text += f" · 첫 {last}건 평균 {avg:+.1f}bp, 기준 +{GATE_BP:g}bp {'이상' if avg >= GATE_BP else '미달'} (오판 가능성 23~28%, 확정 아님)"
+    return text
 
 # -- the engine
 class BandEngine:
@@ -232,7 +269,7 @@ class BandEngine:
         if any(t["ny_day"] == day_str(day) and (t.get("result") or {}).get("outside") for t in trades):
             why = "오늘 비상 손절 또는 외부 청산이 있어 더 들어가지 않음"
         elif score(trades)["drawdown"] > GATE_DRAWDOWN_USD:
-            why = verdict(score(trades))
+            why = verdict(trades)
         elif not self.dry_run and not bool(getattr(self.mt5.terminal_info(), "trade_allowed", False)):
             why = "모의 MT5의 「알고 매매」가 꺼져 있음"
         self.note(day, s, why or "진입")
@@ -322,10 +359,13 @@ def report(ref: Sequence[Mapping[str, Any]] | None = None) -> str:
     s = score(trades)
     lines = ["# 나스닥 장중 모멘텀 — 모의 시험 기록", "",
              f"갱신 {datetime.now(dt.KST).strftime('%Y-%m-%d %H:%M')} KST · 모의계좌 전용 · {LOTS}랏 · AI 없음 · 규칙 고정(2027-01-01)", "",
-             f"- 판정: {verdict(s)}", f"- 닫힌 거래 {s['n']}건 · 평균 {s['avg_bp'] if s['avg_bp'] is not None else '–'}bp · 최대 낙폭 ${s['drawdown']:.2f} / 한도 ${GATE_DRAWDOWN_USD:.0f}"]
+             f"- 판정: {verdict(trades, ref)}", f"- 닫힌 거래 {s['n']}건 · 평균 {s['avg_bp'] if s['avg_bp'] is not None else '–'}bp · 최대 낙폭 ${s['drawdown']:.2f} / 한도 ${GATE_DRAWDOWN_USD:.0f}"]
     if ref is not None:
         avg = sum(r["bp"] for r in ref) / len(ref) if ref else 0
         lines.append(f"- 같은 규칙을 봉으로 채점한 기록(비용 제외): {len(ref)}건 · 평균 {avg:+.1f}bp")
+        g = fill_gap(trades, ref)
+        if g["matched"]:
+            lines.append(f"- 체결 차이(백테스트 비용 {TESTED_COST_BP:g}bp를 뺀 편도 평균, +면 불리): {g['bp']:+.2f}bp · 짝이 맞은 거래 {g['matched']}건")
     lines += ["", "## 거래별 (새것부터)", ""]
     for t in reversed(trades):
         r = t.get("result")

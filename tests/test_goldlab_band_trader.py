@@ -221,3 +221,33 @@ def test_no_trading_on_holidays_or_in_an_unlisted_year():
 
 def test_only_demo_trader_sends_orders():
     assert "order_send(" not in open(bt.__file__, encoding="utf-8").read()
+
+
+def made(n, bp, worse=0.0):
+    """n closed trades of one result, each filled ``worse`` bp per side off the bar prices, and the bars' own record."""
+    trades, ref = [], []
+    for k in range(n):
+        side, day, px = (1, -1)[k % 2], f"d{k:04d}", 20000.0
+        out = px * (1 + side * bp / 1e4)
+        ref.append({"day": day, "side": side, "entry": px, "exit": out})
+        trades.append({"opened_at": day, "closed_at": day, "ny_day": day, "side": side, "fill": px * (1 + side * worse / 1e4),
+                       "result": {"exit": out * (1 - side * worse / 1e4), "bp": bp, "usd": 0.0}})
+    return trades, ref
+
+
+def test_fill_gap_is_per_side_and_beyond_the_tested_cost():
+    for worse in (0.5, 1.4, 3.0):
+        assert bt.fill_gap(*made(60, 5, worse)) == {"matched": 60, "bp": pytest.approx(worse - 0.5, abs=0.02)}
+
+
+@pytest.mark.parametrize("n, bp, worse, word", [(59, -50, 9, "표본 부족"), (60, 5, 1.4, "점검 통과"), (60, 5, 1.7, "중단 기준"), (149, -9, 0.5, "점검 통과"),
+                                                (150, -3.6, 0.5, "탈락 기준"), (150, -3.4, 0.5, "계속 관찰"), (300, 1.9, 0.5, "미달"), (300, 2.0, 0.5, "이상")])
+def test_gates(n, bp, worse, word):
+    assert word in bt.verdict(*made(n, bp, worse))
+
+
+def test_gates_use_the_first_trades_and_need_matching_bars():
+    early, ref = made(150, -3.4, 0.5)
+    late = [{**t, "opened_at": "e" + t["opened_at"], "closed_at": "e" + t["closed_at"], "result": {**t["result"], "bp": -40}} for t in early[:50]]
+    assert "계속 관찰" in bt.verdict(early + late, ref)
+    assert "보류" in bt.verdict(early, ref[100:])
