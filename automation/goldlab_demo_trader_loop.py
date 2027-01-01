@@ -69,6 +69,9 @@ def beat_age(path):
         return float("inf")
 
 
+# the fixed-rule NAS100 trader has its own supervisor (one copy only, by its own port)
+subprocess.Popen([exe, os.path.join(REPO, "automation", "goldlab_band_loop.py")], cwd=REPO, creationflags=flags)
+
 running = {}
 while True:
     for symbol in read_symbols():

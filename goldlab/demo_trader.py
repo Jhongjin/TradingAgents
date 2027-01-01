@@ -545,6 +545,27 @@ def filling(mt5: Any, info: Any) -> int:
     return mt5.ORDER_FILLING_RETURN
 
 
+def market_order(mt5: Any, *, symbol: str, long: bool, volume: float, magic: int, comment: str,
+                 stop: float | None = None, position: int | None = None, dry_run: bool = False) -> tuple[bool, str]:
+    """One gated market order for the fixed-rule trader (band_trader.py); order code stays in this file.
+    An entry needs a stop on the right side and is capped at ``LOTS_HARD_MAX``; ``position`` closes one."""
+
+    check_demo(mt5)
+    tick = mt5.symbol_info_tick(symbol)
+    price = float(tick.ask if long else tick.bid)
+    if position is None:
+        if volume > LOTS_HARD_MAX:
+            raise Refused(f"{volume}랏은 상한 {LOTS_HARD_MAX}랏을 넘음")
+        if stop is None or (stop >= price if long else stop <= price):
+            raise Refused("진입 주문에 올바른 손절이 없음")
+    req = {"action": mt5.TRADE_ACTION_DEAL, "symbol": symbol, "volume": volume, "type": mt5.ORDER_TYPE_BUY if long else mt5.ORDER_TYPE_SELL,
+           "price": price, "deviation": 30, "magic": magic, "comment": comment, "type_time": mt5.ORDER_TIME_GTC,
+           "type_filling": filling(mt5, mt5.symbol_info(symbol)), **({"sl": stop} if position is None else {"position": position})}
+    res = mt5.order_check(req) if dry_run else mt5.order_send(req)
+    code = getattr(res, "retcode", None)
+    return code in ((0,) if dry_run else (mt5.TRADE_RETCODE_DONE, mt5.TRADE_RETCODE_PLACED)), f"{code} {getattr(res, 'comment', '')}"
+
+
 # --------------------------------------------------------------------------
 # the engine
 # --------------------------------------------------------------------------
